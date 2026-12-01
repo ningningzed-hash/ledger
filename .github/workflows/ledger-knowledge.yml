@@ -1,0 +1,28 @@
+name: Ledger confirmed knowledge
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+  pull-requests: read
+concurrency:
+  group: ledger-confirmed-knowledge
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Configure ephemeral Git authentication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh auth setup-git
+      - name: Publish only GitHub-confirmed main merges
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGED_SHA: ${{ github.sha }}
+        run: python3 .loopforge/knowledge.py publish --sha "$MERGED_SHA"

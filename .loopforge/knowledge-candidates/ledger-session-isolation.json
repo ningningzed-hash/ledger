@@ -1,0 +1,12 @@
+{
+  "id": "ledger-session-isolation",
+  "layer": "domain",
+  "status": "active",
+  "title": "异步请求绑定发起用户的账本会话",
+  "appliesWhen": "修改登录、账户切换、异步读写或能力市场调用",
+  "conclusion": "使用 createApi(sessionToken) 绑定调用者；用户切换后，旧请求仍携带旧令牌，不可写入新账本。",
+  "do": ["使用 src/api.ts 的会话绑定 API", "运行 src/api.test.ts 验证跨用户延迟请求", "登录失效与普通业务错误分别处理"],
+  "dont": ["从可变全局状态读取另一个用户的 token", "因普通业务校验失败注销用户", "在日志或知识卡中记录真实令牌"],
+  "tags": ["用户", "会话", "账本", "隔离", "auth", "session"],
+  "evidence": ["src/api.ts", "src/api.test.ts", "README.md"]
+}
