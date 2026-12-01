@@ -85,18 +85,29 @@ def publish(root, sha):
         require(subprocess.run(["git", "merge-base", "--is-ancestor", previous, sha], cwd=root).returncode == 0, "主干历史与知识游标分叉，需人工核实")
     # GitHub may replace pending jobs. Replay every first-parent commit since
     # the last successful publication, not only the latest event's diff.
-    revisions = command(["git", "rev-list", "--first-parent", "--reverse", f"{previous}..{sha}"], root).splitlines() if previous else [sha]
+    revisions = command(["git", "rev-list", "--first-parent", "--reverse", f"{previous}..{sha}" if previous else sha], root).splitlines()
     candidates = []
     for revision in revisions:
-        parent = command(["git", "rev-parse", revision + "^1"], root)
-        changed = command(["git", "diff", "--name-only", parent, revision, "--", ".loopforge/knowledge-candidates"], root).splitlines()
+        parents = command(["git", "rev-list", "--parents", "-n", "1", revision], root).split()[1:]
+        changed = command(["git", "diff", "--name-only", parents[0], revision, "--", ".loopforge/knowledge-candidates"] if parents else ["git", "ls-tree", "-r", "--name-only", revision, "--", ".loopforge/knowledge-candidates"], root).splitlines()
         if not changed:
             continue
         prs = github(f"repos/{REPO}/commits/{revision}/pulls")
-        merged = [p for p in prs if p.get("merge_commit_sha") == revision and p.get("base", {}).get("ref") == "main" and p.get("merged_at")]
+        merged = []
+        for candidate in prs:
+            merge_sha = candidate.get("merge_commit_sha", "")
+            if not candidate.get("merged_at") or candidate.get("base", {}).get("ref") != "main" or not re.fullmatch(r"[0-9a-f]{40}", merge_sha):
+                continue
+            # For a rebase merge, the PR merge SHA is its last rebased commit.
+            # GitHub's commit->pulls association plus both ancestry checks proves
+            # this changed commit belongs to an already-complete merged PR.
+            before_merge = subprocess.run(["git", "merge-base", "--is-ancestor", revision, merge_sha], cwd=root).returncode == 0
+            fully_merged = subprocess.run(["git", "merge-base", "--is-ancestor", merge_sha, sha], cwd=root).returncode == 0
+            if before_merge and fully_merged:
+                merged.append(candidate)
         require(len(merged) == 1, "未找到唯一已合并 PR；禁止把直接推送或探索提交写入知识库")
         pr = merged[0]
-        verify_merged_pr(pr, revision, True)
+        verify_merged_pr(pr, pr["merge_commit_sha"], True)
         for path in changed:
             require(re.fullmatch(r"\.loopforge/knowledge-candidates/[a-z][a-z0-9-]{2,79}\.json", path), "候选知识文件名非法")
             exists = subprocess.run(["git", "cat-file", "-e", f"{revision}:{path}"], cwd=root, capture_output=True).returncode == 0
@@ -104,7 +115,7 @@ def publish(root, sha):
             card = json.loads(command(["git", "show", f"{revision}:{path}"], root))
             validate_card(card)
             require(Path(path).stem == card["id"], "知识 ID 与文件名不一致")
-            card["provenance"] = {"repository": REPO, "pullRequest": pr["number"], "mergedCommit": revision, "mergedAt": pr["merged_at"]}
+            card["provenance"] = {"repository": REPO, "pullRequest": pr["number"], "mergedCommit": pr["merge_commit_sha"], "sourceCommit": revision, "mergedAt": pr["merged_at"]}
             candidates.append(card)
     with tempfile.TemporaryDirectory(prefix="ledger-knowledge-") as temp:
         target = Path(temp)

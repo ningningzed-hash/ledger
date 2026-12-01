@@ -1,4 +1,4 @@
-import copy
+import json
 import sys
 from pathlib import Path
 import subprocess
@@ -46,6 +46,41 @@ class Gates(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 g.validate_runtime({**report, **change}, self.snapshot, self.design)
 
+    def test_original_runtime_record_cannot_be_relabelled(self):
+        original = {"snapshotSha256": "current", "boundary": "contract_and_stub", "status": "passed"}
+        g.validate_execution(original, self.snapshot, self.design)
+        for change in ({"snapshotSha256": "old"}, {"boundary": "code_reading"}, {"status": "failed"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                g.validate_execution({**original, **change}, self.snapshot, self.design)
+
+    def test_staged_unreviewed_content_cannot_pass_publication(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", temp], check=True)
+            for name, value in (("user.name", "Test"), ("user.email", "test@example.invalid")):
+                g.command(["git", "config", name, value], root)
+            source = root / "source.py"
+            source.write_text("reviewed")
+            g.command(["git", "add", "."], root)
+            g.command(["git", "commit", "-m", "reviewed"], root)
+            snapshot = g.fingerprint(root)
+            source.write_text("unreviewed")
+            g.command(["git", "add", "."], root)
+            source.write_text("reviewed")
+            g.command(["git", "commit", "-m", "staged divergence"], root)
+            self.assertEqual(g.fingerprint(root), snapshot)
+            head = g.command(["git", "rev-parse", "HEAD"], root)
+            pr = {"head": {"sha": head}, "base": {"ref": "main", "repo": {"full_name": g.REPO}}, "state": "open", "draft": True}
+            with self.assertRaises(ValueError):
+                g.validate_published_commit(root, snapshot, {"headSha": head}, pr)
+            g.command(["git", "add", "."], root)
+            g.command(["git", "commit", "-m", "commit reviewed tree"], root)
+            head = g.command(["git", "rev-parse", "HEAD"], root)
+            pr["head"]["sha"] = head
+            g.validate_published_commit(root, snapshot, {"headSha": head}, pr)
+            with self.assertRaises(ValueError):
+                g.validate_published_commit(root, snapshot, {"headSha": "stale"}, pr)
+
     def test_fingerprint_detects_untracked_deleted_and_edited_source(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -84,6 +119,15 @@ class Knowledge(unittest.TestCase):
                 k.validate_card({**self.card(), **change})
 
     def test_publish_replays_missed_merges_and_ignores_older_events(self):
+        self.exercise_publication("missed")
+
+    def test_failed_bootstrap_is_replayed_before_cursor_advances(self):
+        self.exercise_publication("bootstrap")
+
+    def test_rebase_pr_uses_last_merge_sha_and_each_source_commit(self):
+        self.exercise_publication("rebase")
+
+    def exercise_publication(self, mode):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             remote, root = base / "remote.git", base / "work"
@@ -113,15 +157,19 @@ class Knowledge(unittest.TestCase):
                 return [merges[sha]]
             first = merged_card("first-card")
             with patch.object(k, "command", side_effect=local_transport), patch.object(k, "github", side_effect=fake_api):
-                k.publish(root, first)
+                if mode != "bootstrap":
+                    k.publish(root, first)
                 missed = merged_card("missed-card")
                 latest = merged_card("latest-card")
+                if mode == "rebase":
+                    merges[missed] = merges[latest]
                 k.publish(root, latest)
                 g.command(["git", "fetch", "origin", k.BRANCH], root)
-                index = __import__("json").loads(g.command(["git", "show", "FETCH_HEAD:index.json"], root))
+                index = json.loads(g.command(["git", "show", "FETCH_HEAD:index.json"], root))
                 self.assertEqual({x["id"] for x in index["cards"]}, {"first-card", "missed-card", "latest-card"})
-                restored = __import__("json").loads(g.command(["git", "show", "FETCH_HEAD:domain/missed-card.json"], root))
-                self.assertEqual(restored["provenance"]["mergedCommit"], missed)
+                restored = json.loads(g.command(["git", "show", "FETCH_HEAD:domain/missed-card.json"], root))
+                self.assertEqual(restored["provenance"]["mergedCommit"], latest if mode == "rebase" else missed)
+                self.assertEqual(restored["provenance"]["sourceCommit"], missed)
                 before = g.command(["git", "ls-remote", "origin", k.BRANCH], root)
                 k.publish(root, first)
                 self.assertEqual(before, g.command(["git", "ls-remote", "origin", k.BRANCH], root))

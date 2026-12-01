@@ -57,7 +57,7 @@ script("runtime-gate", "17 校验实际运行与场景覆盖", "runtime")
 script("final-gate", "18 复核证据与代码未漂移", "final")
 nodes.append({"id": "acceptance", "name": "19 人工验收运行证据", "type": "approval", "taskPrompt": "核对设计一致性、独立清单评审、真实命令日志与核心场景均通过且对应同一代码快照。此处批准只允许创建 PR；不代表批准合并或生产发布。", "rejectTo": "implement", "maxAttempts": 1, "maxReworks": 2})
 agent("mr", "20 创建待评审 PR", "仅提交当前工作分支本任务代码和 .loopforge/knowledge-candidates，禁止提交 .agentflow 或任务根目录报告，禁止强推/主干推送/合并。先重新执行 final 门禁（使用平台预置脚本），失败不得提交。创建或更新同分支 draft PR，描述包含设计追踪、独立评审摘要、真实测试命令和限制；不要公开 token、用户数据或敏感日志。输出 mr.json：url,headSha,base='main',status='awaiting_merge'。GitHub 必需 CI 与合并批准通过后，由有权限的维护者处理合并。", ["mr"])
-agents[-1]["verification"] = [{"id": "final-evidence", "name": "发布产物前重新核对所有证据", "mode": "command", "stage": "before_publish", "executionScope": "run", "required": True, "onFailure": "fail", "commands": ["python3 - <<'LEDGER_GATE'\nimport sys\nsys.argv=['governance','final']\n" + POLICY + "\nLEDGER_GATE"]}]
+agents[-1]["verification"] = [{"id": "final-evidence", "name": "核对已审源码、提交树和远端 PR", "mode": "command", "stage": "before_publish", "executionScope": "run", "required": True, "onFailure": "fail", "commands": ["python3 - <<'LEDGER_GATE'\nimport sys\nsys.argv=['governance','publish']\n" + POLICY + "\nLEDGER_GATE"]}]
 agent("delivery", "21 交付与合并后知识说明", "只读输出 delivery.json：PR 链接、提交、各项验证结果、未验证项、state='awaiting_merge'、knowledgeStatus='pending_merge'、knowledgeRefs。不得把创建 PR 说成已交付上线或已完成知识沉淀。合入 main 后，仓库 Ledger confirmed knowledge 工作流验证 GitHub 合并记录，并自动将候选条目写入 loopforge-knowledge 分支；下次 LOOP 从该分支检索。", ["delivery"])
 
 for index, node in enumerate(nodes):

@@ -78,6 +78,38 @@ def fingerprint(root):
     return {"sha256": digest(entries), "files": entries}
 
 
+def committed_fingerprint(root):
+    entries = []
+    raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"], cwd=root)
+    for row in raw.decode().split("\0"):
+        if not row:
+            continue
+        metadata, rel = row.split("\t", 1)
+        mode, kind, oid = metadata.split()
+        if any(part in EXCLUDED for part in Path(rel).parts) or rel in OUTPUTS:
+            continue
+        require(kind == "blob", "源码快照暂不支持 submodule，需单独审查")
+        data = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=root)
+        mode_value = "symlink" if mode == "120000" else str(int(mode, 8) & 0o111)
+        entries.append([rel, mode_value, hashlib.sha256(data).hexdigest()])
+    entries.sort()
+    return {"sha256": digest(entries), "files": entries}
+
+
+def validate_published_commit(root, snapshot, report, pr):
+    require(committed_fingerprint(root)["sha256"] == snapshot["sha256"], "实际提交树与已审代码不同，禁止发布通过证据")
+    head = command(["git", "rev-parse", "HEAD"], root)
+    require(report.get("headSha") == head and pr.get("head", {}).get("sha") == head, "PR 或报告没有绑定实际提交 SHA")
+    require(pr.get("base", {}).get("ref") == "main" and pr.get("base", {}).get("repo", {}).get("full_name") == REPO, "PR 目标不是 ledger/main")
+    require(pr.get("state") == "open" and pr.get("draft") is True, "交付必须是待评审的草稿 PR")
+
+
+def validate_execution(execution, snapshot, design):
+    require(execution.get("snapshotSha256") == snapshot["sha256"], "原始运行记录来自旧代码快照")
+    require(execution.get("boundary") == design["verificationBoundary"], "原始运行记录验证边界不符")
+    require(execution.get("status") == "passed", "原始运行记录没有通过")
+
+
 def validate_requirements(value):
     items = value.get("requirements", [])
     require(isinstance(items, list) and items, "需求列表不能为空")
@@ -195,7 +227,7 @@ def check_secrets(root):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["security", "requirements", "design", "snapshot", "consistency", "review", "execute", "runtime", "final", "scan"])
+    parser.add_argument("action", choices=["security", "requirements", "design", "snapshot", "consistency", "review", "execute", "runtime", "final", "publish", "scan"])
     action = parser.parse_args().action
     if action == "security":
         security_gate()
@@ -223,15 +255,22 @@ def main():
     if action == "execute":
         run_runtime(root, snapshot, design)
         return
-    if action in {"consistency", "final"}:
+    if action in {"consistency", "final", "publish"}:
         validate_consistency(artifact("consistency", "consistency"), design, snapshot)
-    if action in {"review", "final"}:
+    if action in {"review", "final", "publish"}:
         validate_review(artifact("review", "review"), snapshot)
-    if action in {"runtime", "final"}:
+    if action in {"runtime", "final", "publish"}:
         report = artifact("runtime", "runtime-report")
         execution = artifact("runtime-execution", "execute")
+        validate_execution(execution, snapshot, design)
         require(report.get("executions") == execution.get("executions") and report.get("status") == execution.get("status"), "场景验收篡改了实际执行结果")
         validate_runtime(report, snapshot, design)
+    if action == "publish":
+        report = read_json(Path("mr.json"))
+        match = re.fullmatch(r"https://github\.com/ningningzed-hash/ledger/pull/(\d+)", report.get("url", ""))
+        require(match, "MR 产物不是绑定仓库的 PR")
+        pr = github(f"repos/{REPO}/pulls/{match.group(1)}")
+        validate_published_commit(root, snapshot, report, pr)
     print(f"{action}: passed")
 
 
