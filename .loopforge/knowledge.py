@@ -86,10 +86,10 @@ def publish(root, sha):
     # GitHub may replace pending jobs. Replay every first-parent commit since
     # the last successful publication, not only the latest event's diff.
     revisions = command(["git", "rev-list", "--first-parent", "--reverse", f"{previous}..{sha}" if previous else sha], root).splitlines()
-    candidates = []
+    groups = {}
     for revision in revisions:
         parents = command(["git", "rev-list", "--parents", "-n", "1", revision], root).split()[1:]
-        changed = command(["git", "diff", "--name-only", parents[0], revision, "--", ".loopforge/knowledge-candidates"] if parents else ["git", "ls-tree", "-r", "--name-only", revision, "--", ".loopforge/knowledge-candidates"], root).splitlines()
+        changed = command(["git", "diff", "--no-renames", "--name-only", parents[0], revision, "--", ".loopforge/knowledge-candidates"] if parents else ["git", "ls-tree", "-r", "--name-only", revision, "--", ".loopforge/knowledge-candidates"], root).splitlines()
         if not changed:
             continue
         prs = github(f"repos/{REPO}/commits/{revision}/pulls")
@@ -108,14 +108,27 @@ def publish(root, sha):
         require(len(merged) == 1, "未找到唯一已合并 PR；禁止把直接推送或探索提交写入知识库")
         pr = merged[0]
         verify_merged_pr(pr, pr["merge_commit_sha"], True)
+        group = groups.setdefault(pr["number"], {"pr": pr, "base": parents[0] if parents else None, "paths": {}})
         for path in changed:
             require(re.fullmatch(r"\.loopforge/knowledge-candidates/[a-z][a-z0-9-]{2,79}\.json", path), "候选知识文件名非法")
-            exists = subprocess.run(["git", "cat-file", "-e", f"{revision}:{path}"], cwd=root, capture_output=True).returncode == 0
-            require(exists, "请将知识标为 retired，不要删除候选文件丢失溯源")
-            card = json.loads(command(["git", "show", f"{revision}:{path}"], root))
+            group["paths"][path] = revision
+    # Validate only a PR's final merged state. Rebased intermediate drafts and
+    # candidates added then abandoned inside that same PR must never leak in.
+    order = {revision: index for index, revision in enumerate(revisions)}
+    candidates = []
+    for group in sorted(groups.values(), key=lambda g: order[g["pr"]["merge_commit_sha"]]):
+        pr = group["pr"]
+        merged_sha = pr["merge_commit_sha"]
+        for path, source_commit in group["paths"].items():
+            exists = subprocess.run(["git", "cat-file", "-e", f"{merged_sha}:{path}"], cwd=root, capture_output=True).returncode == 0
+            existed_before = group["base"] and subprocess.run(["git", "cat-file", "-e", f"{group['base']}:{path}"], cwd=root, capture_output=True).returncode == 0
+            if not exists:
+                require(not existed_before, "请将已存在知识标为 retired，不要删除候选文件丢失溯源")
+                continue
+            card = json.loads(command(["git", "show", f"{merged_sha}:{path}"], root))
             validate_card(card)
             require(Path(path).stem == card["id"], "知识 ID 与文件名不一致")
-            card["provenance"] = {"repository": REPO, "pullRequest": pr["number"], "mergedCommit": pr["merge_commit_sha"], "sourceCommit": revision, "mergedAt": pr["merged_at"]}
+            card["provenance"] = {"repository": REPO, "pullRequest": pr["number"], "mergedCommit": merged_sha, "sourceCommit": source_commit, "mergedAt": pr["merged_at"]}
             candidates.append(card)
     with tempfile.TemporaryDirectory(prefix="ledger-knowledge-") as temp:
         target = Path(temp)

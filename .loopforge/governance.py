@@ -73,7 +73,9 @@ def fingerprint(root):
         elif full.is_file():
             content, mode = full.read_bytes(), str(full.stat().st_mode & 0o111)
         else:
-            content, mode = b"", "deleted"
+            # Fingerprint the resulting tree: a deleted path is absent both
+            # before staging and after committing the reviewed deletion.
+            continue
         entries.append([rel, mode, hashlib.sha256(content).hexdigest()])
     return {"sha256": digest(entries), "files": entries}
 

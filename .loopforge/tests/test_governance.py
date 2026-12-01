@@ -94,6 +94,22 @@ class Gates(unittest.TestCase):
             (root / "source.py").unlink()
             self.assertNotEqual(edited, g.fingerprint(root)["sha256"])
 
+    def test_reviewed_deletion_has_same_fingerprint_after_commit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", temp], check=True)
+            for name, value in (("user.name", "Test"), ("user.email", "test@example.invalid")):
+                g.command(["git", "config", name, value], root)
+            (root / "remove-me").write_text("old")
+            g.command(["git", "add", "."], root)
+            g.command(["git", "commit", "-m", "initial"], root)
+            (root / "remove-me").unlink()
+            reviewed = g.fingerprint(root)
+            g.command(["git", "add", "-u"], root)
+            g.command(["git", "commit", "-m", "reviewed deletion"], root)
+            self.assertEqual(reviewed, g.fingerprint(root))
+            self.assertEqual(reviewed, g.committed_fingerprint(root))
+
 
 class Knowledge(unittest.TestCase):
     def card(self):
@@ -127,6 +143,15 @@ class Knowledge(unittest.TestCase):
     def test_rebase_pr_uses_last_merge_sha_and_each_source_commit(self):
         self.exercise_publication("rebase")
 
+    def test_rebase_intermediate_draft_is_validated_at_pr_final_state(self):
+        self.exercise_publication("rebase-corrected")
+
+    def test_rebase_abandoned_candidate_does_not_enter_knowledge(self):
+        self.exercise_publication("rebase-discarded")
+
+    def test_renamed_existing_card_requires_explicit_retirement(self):
+        self.exercise_publication("rename-existing")
+
     def exercise_publication(self, mode):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -136,9 +161,11 @@ class Knowledge(unittest.TestCase):
             for args in (["config", "user.email", "test@example.invalid"], ["config", "user.name", "Test"], ["remote", "add", "origin", str(remote)], ["commit", "--allow-empty", "-m", "baseline"]):
                 g.command(["git", *args], root)
             merges = {}
-            def merged_card(identity):
+            def merged_card(identity, draft=False):
                 card = {**self.card(), "id": identity}
                 card.pop("provenance")
+                if draft:
+                    card.pop("dont")
                 g.write_json(root / ".loopforge/knowledge-candidates" / (identity + ".json"), card)
                 g.command(["git", "add", "."], root)
                 g.command(["git", "commit", "-m", identity], root)
@@ -159,17 +186,35 @@ class Knowledge(unittest.TestCase):
             with patch.object(k, "command", side_effect=local_transport), patch.object(k, "github", side_effect=fake_api):
                 if mode != "bootstrap":
                     k.publish(root, first)
-                missed = merged_card("missed-card")
-                latest = merged_card("latest-card")
-                if mode == "rebase":
+                if mode == "rename-existing":
+                    before = g.command(["git", "ls-remote", "origin", k.BRANCH], root)
+                    g.command(["git", "rm", ".loopforge/knowledge-candidates/first-card.json"], root)
+                    latest = merged_card("latest-card")
+                    changes = g.command(["git", "diff", "--find-renames=50%", "--name-status", first, latest], root)
+                    self.assertTrue(changes.startswith("R"), changes)
+                    with self.assertRaisesRegex(ValueError, "retired"):
+                        k.publish(root, latest)
+                    self.assertEqual(before, g.command(["git", "ls-remote", "origin", k.BRANCH], root))
+                    return
+                missed = merged_card("missed-card", draft=mode in {"rebase-corrected", "rebase-discarded"})
+                if mode == "rebase-discarded":
+                    g.command(["git", "rm", ".loopforge/knowledge-candidates/missed-card.json"], root)
+                latest = merged_card("missed-card" if mode == "rebase-corrected" else "latest-card")
+                if mode.startswith("rebase"):
                     merges[missed] = merges[latest]
                 k.publish(root, latest)
                 g.command(["git", "fetch", "origin", k.BRANCH], root)
                 index = json.loads(g.command(["git", "show", "FETCH_HEAD:index.json"], root))
-                self.assertEqual({x["id"] for x in index["cards"]}, {"first-card", "missed-card", "latest-card"})
-                restored = json.loads(g.command(["git", "show", "FETCH_HEAD:domain/missed-card.json"], root))
-                self.assertEqual(restored["provenance"]["mergedCommit"], latest if mode == "rebase" else missed)
-                self.assertEqual(restored["provenance"]["sourceCommit"], missed)
+                expected = {"first-card", "missed-card", "latest-card"}
+                if mode == "rebase-corrected":
+                    expected.remove("latest-card")
+                if mode == "rebase-discarded":
+                    expected.remove("missed-card")
+                self.assertEqual({x["id"] for x in index["cards"]}, expected)
+                if mode != "rebase-discarded":
+                    restored = json.loads(g.command(["git", "show", "FETCH_HEAD:domain/missed-card.json"], root))
+                    self.assertEqual(restored["provenance"]["mergedCommit"], latest if mode.startswith("rebase") else missed)
+                    self.assertEqual(restored["provenance"]["sourceCommit"], latest if mode == "rebase-corrected" else missed)
                 before = g.command(["git", "ls-remote", "origin", k.BRANCH], root)
                 k.publish(root, first)
                 self.assertEqual(before, g.command(["git", "ls-remote", "origin", k.BRANCH], root))
