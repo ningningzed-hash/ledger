@@ -1,0 +1,74 @@
+name: Ledger quality
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ledger-quality-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  governance:
+    name: governance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .loopforge/tests -v
+      - run: python3 .loopforge/governance.py scan
+      - name: Verify exported assets match source
+        run: |
+          python3 .loopforge/build_assets.py
+          git diff --exit-code -- .loopforge/assets.json
+  frontend-contract:
+    name: frontend-contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: npm install -g pnpm@11.28.5
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build
+  rust-integration:
+    name: rust-integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: disposable-ci-only
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pdisposable-ci-only"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+    env:
+      LEDGER_TEST_DB_URL: mysql://ledger_test:disposable-test-only@127.0.0.1:3306/ledger_test_base
+      LEDGER_ISOLATED_TEST_DB: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install Tauri build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config default-mysql-client
+      - name: Prepare disposable test database privileges
+        env:
+          MYSQL_PWD: disposable-ci-only
+        run: |
+          mysql -h 127.0.0.1 -u root <<'SQL'
+          CREATE USER 'ledger_test'@'%' IDENTIFIED BY 'disposable-test-only';
+          GRANT ALL PRIVILEGES ON `ledger_test_%`.* TO 'ledger_test'@'%';
+          CREATE DATABASE ledger_test_base;
+          SQL
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: cargo +1.99.1 test --locked --lib -- --test-threads=1
+        working-directory: src-tauri
