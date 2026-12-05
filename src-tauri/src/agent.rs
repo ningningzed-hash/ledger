@@ -164,6 +164,7 @@ pub fn tool_defs() -> Value {
     list.extend(crate::analytics::tool_defs());
     list.extend(crate::interest::tool_defs());
     list.extend(crate::advice::tool_defs());
+    list.extend(crate::quant::tool_defs());
     tools
 }
 
@@ -305,6 +306,7 @@ fn exec_tool(c: &mut Conn, name: &str, args: &Value, today: &str) -> Result<Valu
         other => crate::analytics::run(c, other, args, today)
             .or_else(|| crate::interest::run(other, args))
             .or_else(|| crate::advice::run(c, other, args, today))
+            .or_else(|| crate::quant::run_agent_tool(c, other, args))
             .unwrap_or_else(|| Err(Error::Invalid(format!("未知工具:{other}")))),
     }
 }
@@ -892,7 +894,9 @@ mod tests {
         for n in crate::analytics::TOOL_NAMES {
             assert!(names.contains(&n), "缺少工具 {n}");
         }
-        assert_eq!(names.len(), 19);
+        assert!(names.contains(&"quant_overview"));
+        assert!(names.contains(&"quant_backtest_detail"));
+        assert_eq!(names.len(), 21);
         let t = TestDb::new();
         let r = call(&mut t.conn(), "query_transactions", json!({"from":"2026-10-01"}));
         assert_eq!(r["total_count"], 0, "经 run_tool 分派到分析工具");

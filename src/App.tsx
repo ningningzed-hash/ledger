@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Account, BudgetStatus, Category, NetWorth, Settings, Txn, UserProfile, useApi, fmt, thisMonth, toCents, today } from "./api";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -12,6 +12,7 @@ import { InvestView } from "./invest";
 import { CapabilitiesView } from "./capabilities";
 import { ProfileView } from "./profile";
 import { hasLegacyPhilosophy } from "./portfolioText";
+import { SlidingGroup } from "./sliding";
 import "./App.css";
 
 export type Data = {
@@ -84,6 +85,31 @@ export default function App() {
   const [profileError, setProfileError] = useState("");
   const navigated = useRef(false);
   const navigate = (next: string) => { navigated.current = true; setView(next); };
+  const navRef = useRef<HTMLElement>(null);
+  const navBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [pill, setPill] = useState<{ top: number; height: number; ready: boolean; animate: boolean }>({
+    top: 0, height: 0, ready: false, animate: false,
+  });
+  const syncPill = useCallback((animate: boolean) => {
+    const btn = navBtnRefs.current[view];
+    if (!btn) return;
+    setPill((prev) => ({
+      top: btn.offsetTop,
+      height: btn.offsetHeight,
+      ready: true,
+      animate: animate && prev.ready,
+    }));
+  }, [view]);
+  useLayoutEffect(() => {
+    syncPill(navigated.current);
+  }, [syncPill]);
+  useEffect(() => {
+    const el = navRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => syncPill(false));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncPill]);
   const loadProfile = useCallback(async () => {
     setProfileError("");
     try {
@@ -193,18 +219,29 @@ export default function App() {
     <div className="app">
       <aside className="side">
         <div className="brand"><div className="logo">¥</div><span>Ledger</span></div>
-        {NAV.map((n) => {
-          const title = n.group && n.group !== lastGroup ? <div className="grp" key={`g-${n.group}`}>{n.group}</div> : null;
-          lastGroup = n.group;
-          return (
-            <span key={n.key} style={{ display: "contents" }}>
-              {title}
-              <button className={`nav${view === n.key ? " on" : ""}${n.soon ? " soon" : ""}`} onClick={() => !n.soon && navigate(n.key)}>
-                {n.icon}<span>{n.label}</span>{n.soon && <em>soon</em>}
-              </button>
-            </span>
-          );
-        })}
+        <nav className="nav-list" ref={navRef} aria-label="主导航">
+          <div
+            className={`nav-pill${pill.ready ? " ready" : ""}${pill.animate ? " anim" : ""}`}
+            aria-hidden="true"
+            style={{ transform: `translate3d(0, ${pill.top}px, 0)`, height: pill.height }}
+          />
+          {NAV.map((n) => {
+            const title = n.group && n.group !== lastGroup ? <div className="grp" key={`g-${n.group}`}>{n.group}</div> : null;
+            lastGroup = n.group;
+            return (
+              <span key={n.key} style={{ display: "contents" }}>
+                {title}
+                <button
+                  ref={(el) => { navBtnRefs.current[n.key] = el; }}
+                  className={`nav${view === n.key ? " on" : ""}${n.soon ? " soon" : ""}`}
+                  onClick={() => !n.soon && navigate(n.key)}
+                >
+                  {n.icon}<span>{n.label}</span>{n.soon && <em>soon</em>}
+                </button>
+              </span>
+            );
+          })}
+        </nav>
         <div className="sp" />
         {WIDGETS.map((w) => w(data))}
         <button className="addbtn" style={{ marginTop: 10 }} onClick={() => setModal(true)}>＋ <span>记一笔</span></button>
@@ -276,10 +313,10 @@ function AddModal({ d, onClose, onSave }: {
         onSave({ accountId: accountId ? +accountId : null, categoryId, kind, amount: cents, date, note });
       }}>
         <h2>记一笔</h2>
-        <div className="tog kind-tog" role="radiogroup" aria-label="收支类型">
+        <SlidingGroup active={kind} className="tog kind-tog" role="radiogroup" aria-label="收支类型">
           <button type="button" role="radio" aria-checked={kind === "expense"} className={kind === "expense" ? "on" : ""} onClick={() => { setKind("expense"); setCategoryId(null); }}>− 支出</button>
           <button type="button" role="radio" aria-checked={kind === "income"} className={kind === "income" ? "on" : ""} onClick={() => { setKind("income"); setCategoryId(null); }}>+ 收入</button>
-        </div>
+        </SlidingGroup>
         <label className="big-amt">
           <span className="sign" aria-hidden="true">{kind === "income" ? "+¥" : "−¥"}</span>
           <input className="big num" type="number" step="0.01" min="0.01" placeholder="0.00" autoFocus

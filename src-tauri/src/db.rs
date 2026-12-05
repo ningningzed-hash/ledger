@@ -88,7 +88,7 @@ pub fn connect(cfg: &DbConfig) -> Result<Pool> {
 }
 
 /// 建表。所有金额为整数"分";日期/月份存为文本(YYYY-MM-DD / YYYY-MM),便于直接比较。
-const STATEMENTS: [&str; 21] = [
+const STATEMENTS: [&str; 30] = [
     "CREATE TABLE IF NOT EXISTS account (
         id        BIGINT PRIMARY KEY AUTO_INCREMENT,
         name      VARCHAR(255) NOT NULL,
@@ -261,6 +261,136 @@ const STATEMENTS: [&str; 21] = [
         secid     VARCHAR(32) NOT NULL,
         quote_day VARCHAR(10) NOT NULL,
         PRIMARY KEY (secid, quote_day)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:历史前复权日线缓存(可重新拉取,不进备份)
+    "CREATE TABLE IF NOT EXISTS quant_bar (
+        secid      VARCHAR(32) NOT NULL,
+        trade_date VARCHAR(10) NOT NULL,
+        open       DOUBLE      NOT NULL,
+        high       DOUBLE      NOT NULL,
+        low        DOUBLE      NOT NULL,
+        close      DOUBLE      NOT NULL,
+        volume     DOUBLE      NOT NULL DEFAULT 0,
+        fetched_at BIGINT      NOT NULL DEFAULT 0,
+        PRIMARY KEY (secid, trade_date)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:已保存策略定义
+    "CREATE TABLE IF NOT EXISTS quant_strategy (
+        id             BIGINT PRIMARY KEY AUTO_INCREMENT,
+        name           VARCHAR(100) NOT NULL,
+        kind           VARCHAR(32)  NOT NULL,
+        symbols_json   MEDIUMTEXT   NOT NULL,
+        params_json    MEDIUMTEXT   NOT NULL,
+        cost_json      MEDIUMTEXT   NOT NULL,
+        paper_enabled  TINYINT      NOT NULL DEFAULT 0,
+        signal_enabled TINYINT      NOT NULL DEFAULT 0,
+        last_paper_day VARCHAR(10)  NULL,
+        created_at     VARCHAR(32)  NOT NULL,
+        updated_at     VARCHAR(32)  NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:保存的回测快照
+    "CREATE TABLE IF NOT EXISTS quant_backtest (
+        id            BIGINT PRIMARY KEY AUTO_INCREMENT,
+        strategy_id   BIGINT       NULL,
+        strategy_name VARCHAR(100) NOT NULL,
+        kind          VARCHAR(32)  NOT NULL,
+        symbols_json  MEDIUMTEXT   NOT NULL,
+        params_json   MEDIUMTEXT   NOT NULL,
+        start_date    VARCHAR(10)  NOT NULL,
+        end_date      VARCHAR(10)  NOT NULL,
+        initial_cash  BIGINT       NOT NULL,
+        metrics_json  MEDIUMTEXT   NOT NULL,
+        equity_json   MEDIUMTEXT   NOT NULL,
+        trades_json   MEDIUMTEXT   NOT NULL,
+        created_at    VARCHAR(32)  NOT NULL,
+        CONSTRAINT fk_qbt_strategy FOREIGN KEY (strategy_id) REFERENCES quant_strategy(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:模拟盘虚拟账户(与真实账本完全隔离)
+    "CREATE TABLE IF NOT EXISTS quant_paper_account (
+        id             BIGINT PRIMARY KEY AUTO_INCREMENT,
+        name           VARCHAR(64) NOT NULL,
+        initial_cash   BIGINT      NOT NULL,
+        cash           BIGINT      NOT NULL,
+        commission_bps INT         NOT NULL DEFAULT 3,
+        stamp_duty_bps INT         NOT NULL DEFAULT 5,
+        slippage_bps   INT         NOT NULL DEFAULT 5,
+        created_at     VARCHAR(32) NOT NULL,
+        updated_at     VARCHAR(32) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:模拟盘持仓(shares 为份额 × 10000)
+    "CREATE TABLE IF NOT EXISTS quant_paper_position (
+        id                BIGINT PRIMARY KEY AUTO_INCREMENT,
+        account_id        BIGINT       NOT NULL,
+        secid             VARCHAR(32)  NOT NULL,
+        code              VARCHAR(16)  NOT NULL,
+        name              VARCHAR(100) NOT NULL,
+        currency          VARCHAR(8)   NOT NULL DEFAULT 'CNY',
+        shares            BIGINT       NOT NULL,
+        avg_cost_cny      DOUBLE       NOT NULL,
+        last_price_native DOUBLE       NULL,
+        last_fx           DOUBLE       NULL,
+        last_buy_day      VARCHAR(10)  NULL,
+        updated_at        VARCHAR(32)  NOT NULL,
+        UNIQUE KEY uq_qpp_acc_secid (account_id, secid),
+        CONSTRAINT fk_qpp_account FOREIGN KEY (account_id) REFERENCES quant_paper_account(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:模拟盘成交流水
+    "CREATE TABLE IF NOT EXISTS quant_paper_order (
+        id           BIGINT PRIMARY KEY AUTO_INCREMENT,
+        account_id   BIGINT       NOT NULL,
+        strategy_id  BIGINT       NULL,
+        signal_id    BIGINT       NULL,
+        secid        VARCHAR(32)  NOT NULL,
+        name         VARCHAR(100) NOT NULL,
+        side         VARCHAR(8)   NOT NULL,
+        trade_date   VARCHAR(10)  NOT NULL,
+        shares       BIGINT       NOT NULL,
+        price_native DOUBLE       NOT NULL,
+        fx_rate      DOUBLE       NOT NULL,
+        price_cny    DOUBLE       NOT NULL,
+        amount_cny   BIGINT       NOT NULL,
+        fee_cny      BIGINT       NOT NULL,
+        reason       VARCHAR(255) NOT NULL DEFAULT '',
+        created_at   VARCHAR(32)  NOT NULL,
+        KEY idx_qpo_acc_date (account_id, trade_date),
+        CONSTRAINT fk_qpo_account  FOREIGN KEY (account_id)  REFERENCES quant_paper_account(id) ON DELETE CASCADE,
+        CONSTRAINT fk_qpo_strategy FOREIGN KEY (strategy_id) REFERENCES quant_strategy(id)      ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:模拟盘每日净值快照
+    "CREATE TABLE IF NOT EXISTS quant_paper_snapshot (
+        account_id   BIGINT      NOT NULL,
+        date         VARCHAR(10) NOT NULL,
+        equity       BIGINT      NOT NULL,
+        cash         BIGINT      NOT NULL,
+        market_value BIGINT      NOT NULL,
+        PRIMARY KEY (account_id, date),
+        CONSTRAINT fk_qps_account FOREIGN KEY (account_id) REFERENCES quant_paper_account(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:策略信号历史
+    "CREATE TABLE IF NOT EXISTS quant_signal (
+        id               BIGINT PRIMARY KEY AUTO_INCREMENT,
+        strategy_id      BIGINT       NOT NULL,
+        strategy_name    VARCHAR(100) NOT NULL,
+        secid            VARCHAR(32)  NOT NULL,
+        name             VARCHAR(100) NOT NULL,
+        quote_day        VARCHAR(10)  NOT NULL,
+        side             VARCHAR(16)  NOT NULL,
+        ref_price        DOUBLE       NOT NULL,
+        suggested_weight DOUBLE       NULL,
+        reason           VARCHAR(255) NOT NULL DEFAULT '',
+        status           VARCHAR(16)  NOT NULL DEFAULT 'pending',
+        created_at       VARCHAR(32)  NOT NULL,
+        KEY idx_qsig_day (quote_day),
+        CONSTRAINT fk_qsig_strategy FOREIGN KEY (strategy_id) REFERENCES quant_strategy(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    // 量化:策略信号通知去重状态(运行状态,不进备份)
+    "CREATE TABLE IF NOT EXISTS quant_signal_sent (
+        strategy_id BIGINT      NOT NULL,
+        secid       VARCHAR(32) NOT NULL,
+        quote_day   VARCHAR(10) NOT NULL,
+        side        VARCHAR(16) NOT NULL,
+        PRIMARY KEY (strategy_id, secid, quote_day, side),
+        CONSTRAINT fk_qss_strategy FOREIGN KEY (strategy_id) REFERENCES quant_strategy(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
     "INSERT IGNORE INTO category (name, kind) VALUES
         ('餐饮','expense'),('交通','expense'),('购物','expense'),('居住','expense'),

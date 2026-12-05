@@ -4,6 +4,7 @@ import { AlertSettings, Holding, PriceRange, PriceSeries, Quote, WatchItem, useA
 import { lineScale, linear, nearestIndex, spreadX } from "./charts";
 import { RANGES, RangeStats, alertText, changeText, parseAlertPct, pctText, pointTitle, priceText, rangeStats, timeTicks, trendClass } from "./marketText";
 import { ChartHead, TIP_H, Tip, tipFlips, useWidth } from "./viz";
+import { SlidingGroup } from "./sliding";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : String(e));
 /** 报价刷新间隔;分时走势(当日、5日)刷新得慢一些 */
@@ -108,20 +109,24 @@ export function MarketView({ mode }: { mode: "chart" | "table" }) {
           <button className="btn" disabled={adding || !code.trim()}>{adding ? "查找中…" : "添加"}</button>
         </form>
         {error && <div className="notice bad" style={{ marginTop: 0, marginBottom: 10 }}>{error}</div>}
-        {list?.map((w) => {
-          const wq = quotes[w.secid];
-          return (
-            <div key={w.id} className={`row wrow${w.secid === sel ? " on" : ""}`} role="button" tabIndex={0}
-              onClick={() => setSel(w.secid)} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), setSel(w.secid))}>
-              <div className="t"><b>{w.name}</b><span>{w.code}</span></div>
-              <div className="wq">
-                <b className="num">{priceText(wq?.price)}</b>
-                <span className={`chg ${trendClass(wq?.change_pct)}`}>{pctText(wq?.change_pct)}</span>
-              </div>
-              <button className="x" title={`从自选移除 ${w.name}`} aria-label={`从自选移除 ${w.name}`} onClick={(e) => { e.stopPropagation(); remove(w); }}>×</button>
-            </div>
-          );
-        })}
+        {list && list.length > 0 && (
+          <SlidingGroup active={sel} className="wlist">
+            {list.map((w) => {
+              const wq = quotes[w.secid];
+              return (
+                <div key={w.id} className={`row wrow${w.secid === sel ? " on" : ""}`} role="button" tabIndex={0}
+                  onClick={() => setSel(w.secid)} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), setSel(w.secid))}>
+                  <div className="t"><b>{w.name}</b><span>{w.code}</span></div>
+                  <div className="wq">
+                    <b className="num">{priceText(wq?.price)}</b>
+                    <span className={`chg ${trendClass(wq?.change_pct)}`}>{pctText(wq?.change_pct)}</span>
+                  </div>
+                  <button className="x" title={`从自选移除 ${w.name}`} aria-label={`从自选移除 ${w.name}`} onClick={(e) => { e.stopPropagation(); remove(w); }}>×</button>
+                </div>
+              );
+            })}
+          </SlidingGroup>
+        )}
         {list && list.length === 0 && <div className="empty">还没有自选。输入代码添加,或点下面的快捷入口</div>}
         {list && (list.length === 0 || fromHoldings.length > 0) && (
           <div className="quick">
@@ -148,11 +153,11 @@ export function MarketView({ mode }: { mode: "chart" | "table" }) {
                   {q?.time && <> · 更新于 {q.time.slice(5)}</>}
                 </div>
               </div>
-              <div className="seg" role="group" aria-label="时间范围">
+              <SlidingGroup active={range} className="seg" role="group" aria-label="时间范围">
                 {RANGES.map((r) => (
                   <button key={r.key} className={range === r.key ? "on" : ""} aria-pressed={range === r.key} onClick={() => setRange(r.key)}>{r.label}</button>
                 ))}
-              </div>
+              </SlidingGroup>
             </div>
             {seriesErr && <div className="notice bad">{seriesErr}</div>}
             {!series && !seriesErr && <div className="empty">加载走势…</div>}

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { Account, Goal, GoalInput, GoalKind, useApi, fmt, toCents } from "./api";
 import { STATUS_LABEL, describeGoal, sortGoals } from "./goalText";
+import { SlidingGroup } from "./sliding";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : String(e));
 const KIND_LABEL: Record<GoalKind, string> = { save: "存钱", payoff: "还债" };
@@ -139,10 +140,10 @@ function GoalModal({ goal, accounts, onClose, onSaved }: {
     <div className="modal on" onClick={(e) => e.target === e.currentTarget && onClose()}>
       <form className="sheet" onSubmit={submit}>
         <h2>{goal ? "编辑目标" : "新建目标"}</h2>
-        <div className="tog">
+        <SlidingGroup active={kind} className="tog">
           <button type="button" className={kind === "save" ? "on" : ""} onClick={() => switchKind("save")}>存钱</button>
           <button type="button" className={kind === "payoff" ? "on" : ""} onClick={() => switchKind("payoff")}>还债</button>
-        </div>
+        </SlidingGroup>
 
         <label className="lbl">名称</label>
         <input className="f" autoFocus maxLength={60} placeholder={kind === "save" ? "如:两年攒 20 万" : "如:还清信用卡"} value={name} onChange={(e) => setName(e.target.value)} />
