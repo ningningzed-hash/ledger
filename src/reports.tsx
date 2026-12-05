@@ -5,6 +5,7 @@ import {
   barScale, compactYuan, labelEvery, lineScale, linear, monthName, monthTicks, nearestIndex, roundedTopBar, spreadX,
 } from "./charts";
 import { ChartHead, Legend, TIP_H, Tip, tipFlips, useWidth } from "./viz";
+import { SlidingGroup } from "./sliding";
 
 // 一个实体在整页保持同一种颜色:净资产=蓝,收入=浅青,支出=橙(色板见 App.css 的 --v-*)
 const RANGES: { label: string; months: number }[] = [
@@ -40,15 +41,15 @@ export function ReportView() {
     <>
       <div className="head"><h1>报表</h1></div>
       <div className="filters">
-        <div className="seg" role="group" aria-label="时间范围">
+        <SlidingGroup active={months} className="seg" role="group" aria-label="时间范围">
           {RANGES.map((r) => (
             <button key={r.months} className={months === r.months ? "on" : ""} onClick={() => setMonths(r.months)}>{r.label}</button>
           ))}
-        </div>
-        <div className="seg" role="group" aria-label="显示方式">
+        </SlidingGroup>
+        <SlidingGroup active={mode} className="seg" role="group" aria-label="显示方式">
           <button className={mode === "chart" ? "on" : ""} onClick={() => setMode("chart")}>图表</button>
           <button className={mode === "table" ? "on" : ""} onClick={() => setMode("table")}>表格</button>
-        </div>
+        </SlidingGroup>
       </div>
 
       {error && <div className="notice bad">{error}</div>}

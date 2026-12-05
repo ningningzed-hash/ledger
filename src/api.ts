@@ -174,6 +174,88 @@ export type ChatReply = { text: string; drafts: TxnDraft[]; actions: ActionDraft
 export type SavedReview = { month: string; content: string; created_at: string };
 export type Insight = { code: string; level: "bad" | "warn" | "info"; title: string; detail: string; question: string };
 
+// ---- 量化交易(回测、模拟盘、策略信号) ----
+export type QuantStrategyKind = "ma_cross" | "grid" | "mean_reversion" | "momentum_rotation" | "dca_rebalance";
+export type QuantExecMode = "next_open" | "close";
+export type QuantSymbol = { secid: string; code: string; name: string; weight?: number | null };
+export type QuantCostConfig = {
+  commission_bps: number; min_commission: number; stamp_duty_bps: number; slippage_bps: number; exec_mode: QuantExecMode;
+};
+export type QuantStrategy = {
+  id: number; name: string; kind: QuantStrategyKind; symbols: QuantSymbol[];
+  params: Record<string, unknown>; cost: QuantCostConfig;
+  paper_enabled: boolean; signal_enabled: boolean; last_paper_day: string | null;
+  created_at: string; updated_at: string;
+};
+export type QuantStrategyInput = {
+  name: string; kind: QuantStrategyKind; symbols: QuantSymbol[];
+  params: Record<string, unknown>; cost: QuantCostConfig;
+};
+export type QuantBacktestRequest = {
+  strategy_id: number | null; strategy_name: string; kind: QuantStrategyKind; symbols: QuantSymbol[];
+  params: Record<string, unknown>; cost: QuantCostConfig;
+  start_date: string; end_date: string; initial_cash: number; force_refresh?: boolean; save?: boolean;
+};
+export type QuantEquityPoint = { date: string; equity: number; benchmark: number; drawdown_pct: number };
+export type QuantTradeRecord = {
+  date: string; signal_date: string; secid: string; name: string; side: "buy" | "sell";
+  shares: number; price: number; amount: number; fee: number; reason: string;
+};
+export type QuantBacktestMetrics = {
+  total_return_pct: number; cagr_pct: number | null; xirr_pct?: number | null;
+  benchmark_return_pct: number; excess_return_pct: number;
+  max_drawdown_pct: number; max_drawdown_days: number; annualized_vol_pct: number | null; sharpe_ratio: number | null;
+  win_rate_pct: number | null; profit_loss_ratio: number | null; trade_count: number; total_fee: number;
+  final_equity: number; total_invested: number; exec_mode: QuantExecMode;
+  cross_currency_note: string | null; alignment_note?: string | null;
+};
+export type QuantBacktestResult = {
+  start_date: string; end_date: string; initial_cash: number;
+  metrics: QuantBacktestMetrics; equity_curve: QuantEquityPoint[]; trades: QuantTradeRecord[];
+};
+export type QuantSavedBacktest = {
+  id: number; strategy_id: number | null; strategy_name: string; kind: QuantStrategyKind; symbols: QuantSymbol[];
+  params: Record<string, unknown>; start_date: string; end_date: string; initial_cash: number;
+  metrics: QuantBacktestMetrics; created_at: string;
+};
+export type QuantSavedBacktestDetail = {
+  summary: QuantSavedBacktest; equity_curve: QuantEquityPoint[]; trades: QuantTradeRecord[];
+};
+export type PaperAccount = {
+  id: number; name: string; initial_cash: number; cash: number;
+  commission_bps: number; stamp_duty_bps: number; slippage_bps: number; created_at: string; updated_at: string;
+};
+export type PaperPosition = {
+  id: number; secid: string; code: string; name: string; currency: string; shares: number;
+  avg_cost_cny: number; last_price_native: number | null; last_fx: number | null; price_cny: number;
+  market_value_cny: number; pnl_cny: number; pnl_pct: number; last_buy_day: string | null;
+};
+export type PaperOrder = {
+  id: number; strategy_id: number | null; signal_id: number | null; secid: string; name: string;
+  side: "buy" | "sell"; trade_date: string; shares: number; price_native: number; fx_rate: number;
+  price_cny: number; amount_cny: number; fee_cny: number; reason: string; created_at: string;
+};
+export type PaperSnapshot = { date: string; equity: number; cash: number; market_value: number };
+export type PaperView = {
+  account: PaperAccount; market_value: number; total_equity: number; total_pnl: number; total_return_pct: number;
+  positions: PaperPosition[]; orders: PaperOrder[]; snapshots: PaperSnapshot[];
+};
+export type PaperInitInput = {
+  name?: string | null; initial_cash: number; commission_bps?: number | null; stamp_duty_bps?: number | null; slippage_bps?: number | null;
+};
+export type PaperManualOrderInput = {
+  secid: string; code: string; name: string; side: "buy" | "sell"; shares: number; price_native?: number | null; reason?: string | null;
+};
+export type PaperStepSummary = { executed_orders: number; skipped_strategies: number; messages: string[] };
+export type QuantSignal = {
+  id: number; strategy_id: number; strategy_name: string; secid: string; name: string;
+  quote_day: string; side: "buy" | "sell" | "rebalance"; ref_price: number; suggested_weight: number | null;
+  reason: string; status: "pending" | "executed" | "ignored"; created_at: string;
+};
+export type QuantSignalScanResult = { checked_strategies: number; new_signals: QuantSignal[] };
+export type LongPortConfig = { enabled: boolean; app_key: string; app_secret: string; access_token: string };
+export type LongPortProbe = { ok: boolean; message: string; samples: string[] };
+
 export const ACCOUNT_KINDS: Record<string, string> = {
   cash: "现金", deposit: "存款", property: "房产", investment: "理财", liability: "负债",
 };
@@ -272,5 +354,30 @@ function buildApi(invoke: <T>(command: string, args?: Record<string, unknown>) =
   listReviews: () => invoke<SavedReview[]>("list_reviews"),
   deleteReview: (month: string) => invoke<void>("delete_review", { month }),
   getInsights: () => invoke<Insight[]>("get_insights", { today: today() }),
+  // 量化交易
+  quantResolveSymbol: (code: string) => invoke<QuantSymbol>("quant_resolve_symbol", { code }),
+  quantListStrategies: () => invoke<QuantStrategy[]>("quant_list_strategies"),
+  quantSaveStrategy: (input: QuantStrategyInput) => invoke<QuantStrategy>("quant_save_strategy", { input }),
+  quantUpdateStrategy: (id: number, input: QuantStrategyInput) => invoke<QuantStrategy>("quant_update_strategy", { id, input }),
+  quantSetStrategyFlags: (id: number, paperEnabled: boolean | null, signalEnabled: boolean | null) =>
+    invoke<QuantStrategy>("quant_set_strategy_flags", { id, paperEnabled, signalEnabled }),
+  quantDeleteStrategy: (id: number) => invoke<void>("quant_delete_strategy", { id }),
+  quantRunBacktest: (request: QuantBacktestRequest) =>
+    invoke<{ result: QuantBacktestResult; saved_id: number | null }>("quant_run_backtest", { request, today: today() }),
+  quantListBacktests: () => invoke<QuantSavedBacktest[]>("quant_list_backtests"),
+  quantGetBacktest: (id: number) => invoke<QuantSavedBacktestDetail>("quant_get_backtest", { id }),
+  quantDeleteBacktest: (id: number) => invoke<void>("quant_delete_backtest", { id }),
+  quantInitPaper: (input: PaperInitInput) => invoke<PaperView>("quant_init_paper", { input, today: today() }),
+  quantGetPaper: (refresh = false) => invoke<PaperView | null>("quant_get_paper", { today: today(), refresh }),
+  quantResetPaper: (initialCash: number | null = null) => invoke<PaperView>("quant_reset_paper", { initialCash, today: today() }),
+  quantPlacePaperOrder: (input: PaperManualOrderInput) => invoke<PaperOrder>("quant_place_paper_order", { input, today: today() }),
+  quantStepPaper: () => invoke<PaperStepSummary>("quant_step_paper", { today: today() }),
+  quantListSignals: (status?: string | null) => invoke<QuantSignal[]>("quant_list_signals", { status: status ?? null }),
+  quantScanSignals: () => invoke<QuantSignalScanResult>("quant_scan_signals", { today: today() }),
+  quantIgnoreSignal: (id: number) => invoke<void>("quant_ignore_signal", { id }),
+  quantExecuteSignal: (id: number) => invoke<PaperOrder>("quant_execute_signal", { id, today: today() }),
+  getMarketSourceConfig: () => invoke<LongPortConfig>("get_market_source_config"),
+  saveMarketSourceConfig: (config: LongPortConfig) => invoke<LongPortConfig>("save_market_source_config", { config }),
+  testLongportConnection: (config: LongPortConfig) => invoke<LongPortProbe>("test_longport_connection", { config }),
 };
 }

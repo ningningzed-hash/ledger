@@ -16,7 +16,8 @@ use mysql::prelude::Queryable;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// 东方财富报价接口:主站经常直接断开连接,备用站(延时行情站,实测个股同样是实时价)成功率更高
 const QUOTE_URLS: [&str; 2] = ["https://push2.eastmoney.com/api/qt/ulist.np/get", "https://push2delay.eastmoney.com/api/qt/ulist.np/get"];
@@ -25,7 +26,12 @@ const SINA_URL: &str = "https://hq.sinajs.cn/list=";
 const SINA_REFERER: &str = "https://finance.sina.com.cn";
 /// 腾讯报价接口:只用来查美股在哪个交易所(新浪不给交易所)
 const TENCENT_URL: &str = "https://qt.gtimg.cn/q=";
+/// 腾讯前复权日线接口:东方财富限流时的免费兜底源(支持 A 股、港股、美股)
+const TENCENT_KLINE_URL: &str = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get";
+/// Yahoo Finance v8 历史图表接口:港美股(及部分 A 股)前复权日线二线免费兜底
+const YAHOO_CHART_URL: &str = "https://query1.finance.yahoo.com/v8/finance/chart/";
 const KLINE_URL: &str = "https://push2his.eastmoney.com/api/qt/stock/kline/get";
+const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 /// f2 现价、f3 涨跌幅、f4 涨跌额、f12 代码、f13 市场、f14 名称、f15 最高、f16 最低、f17 今开、f18 昨收、f124 行情时间
 const QUOTE_FIELDS: &str = "f2,f3,f4,f12,f13,f14,f15,f16,f17,f18,f124";
 const MAX_WATCH: usize = 50;
@@ -61,6 +67,32 @@ pub struct Point {
     /// 日线为 YYYY-MM-DD,分钟线为 YYYY-MM-DD HH:MM
     pub t: String,
     pub price: f64,
+}
+
+#[derive(Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub date: String,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+/// 规范化单根 K 线 OHLC(修复上游前复权精度误差导致的 open/close 略高于 high 或略低于 low)
+pub fn sanitize_bar(mut b: Bar) -> Bar {
+    let top = b.open.max(b.close);
+    let bot = b.open.min(b.close);
+    if b.high < top {
+        b.high = top;
+    }
+    if b.low > bot {
+        b.low = bot;
+    }
+    if !b.volume.is_finite() || b.volume < 0.0 {
+        b.volume = 0.0;
+    }
+    b
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -184,6 +216,36 @@ pub fn parse_klines(v: &Value) -> Vec<Point> {
         .collect()
 }
 
+/// 日线 OHLCV 解析:东方财富 fields2=f51,f52,f53,f54,f55,f56 返回顺序为 日期,开,收,高,低,量
+pub fn parse_ohlcv(v: &Value) -> Vec<Bar> {
+    let Some(lines) = v["data"]["klines"].as_array() else { return vec![] };
+    let mut out: Vec<Bar> = lines
+        .iter()
+        .filter_map(|l| {
+            let parts: Vec<&str> = l.as_str()?.split(',').collect();
+            if parts.len() < 6 {
+                return None;
+            }
+            let date = parts[0].trim();
+            if date.len() != 10 || NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+                return None;
+            }
+            let open: f64 = parts[1].parse().ok()?;
+            let close: f64 = parts[2].parse().ok()?;
+            let high: f64 = parts[3].parse().ok()?;
+            let low: f64 = parts[4].parse().ok()?;
+            let volume: f64 = parts[5].parse().ok()?;
+            if ![open, high, low, close].iter().all(|x| x.is_finite() && *x > 0.0) || !volume.is_finite() || volume < 0.0 {
+                return None;
+            }
+            Some(sanitize_bar(Bar { date: date.to_string(), open, high, low, close, volume }))
+        })
+        .collect();
+    out.sort_by(|a, b| a.date.cmp(&b.date));
+    out.dedup_by(|a, b| a.date == b.date);
+    out
+}
+
 // ---------- 时间范围 ----------
 
 /// (K 线周期, 取多少根)。分钟线多取几天,再按日期裁出当日 / 最近 5 个交易日
@@ -229,6 +291,41 @@ pub fn trim_range(points: Vec<Point>, range: &str) -> (Vec<Point>, Option<f64>) 
 
 // ---------- 网络 ----------
 
+/// 单域名轻量限速(>= 250ms 间隔),防止批量回测或轮询短时间内触发免费行情源限流
+fn throttle_host(url: &str) {
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("default")
+        .to_string();
+    let min_gap = Duration::from_millis(250);
+    let wait = {
+        let mut map = LAST.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        let now = Instant::now();
+        let target = map.get(&host).map(|t| *t + min_gap).unwrap_or(now);
+        let next = target.max(now);
+        map.insert(host, next);
+        next.saturating_duration_since(now)
+    };
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
+
+fn referer_for(url: &str) -> Option<&'static str> {
+    if url.contains("eastmoney.com") {
+        Some("https://quote.eastmoney.com/")
+    } else if url.contains("gtimg.cn") {
+        Some("https://gu.qq.com/")
+    } else if url.contains("yahoo.com") {
+        Some("https://finance.yahoo.com/")
+    } else {
+        None
+    }
+}
+
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into()
 }
@@ -240,7 +337,11 @@ fn transient(e: &ureq::Error) -> bool {
 }
 
 fn get_once(url: &str, query: &[(&str, &str)]) -> std::result::Result<Value, ureq::Error> {
-    let mut req = http().get(url);
+    throttle_host(url);
+    let mut req = http().get(url).header("User-Agent", BROWSER_UA);
+    if let Some(r) = referer_for(url) {
+        req = req.header("Referer", r);
+    }
     for (k, v) in query {
         req = req.query(*k, *v);
     }
@@ -302,6 +403,38 @@ pub fn fetch_quotes(secids: &[String]) -> Result<Vec<Quote>> {
         }
     }
     Err(Error::Net(format!("暂时无法获取行情(东方财富、新浪各试了 {ROUNDS} 次),请稍后再试:{}", errors.join(";"))))
+}
+
+/// 优先使用长桥 OpenAPI 拉取实时报价(若已配置并启用),不支持或未返回的标的(如汇率、指数、北交所)自动走免费源补齐。
+pub fn fetch_quotes_with_longport(lp: Option<&crate::longport::LongPortConfig>, secids: &[String]) -> Result<Vec<Quote>> {
+    if secids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut got: HashMap<String, Quote> = HashMap::new();
+    if let Some(cfg) = lp.filter(|c| c.is_active()) {
+        if let Ok(map) = crate::longport::fetch_quotes(cfg, secids) {
+            for (k, v) in map {
+                got.insert(k.to_ascii_uppercase(), v);
+            }
+        }
+    }
+    let missing: Vec<String> = secids
+        .iter()
+        .filter(|s| !got.contains_key(&s.to_ascii_uppercase()))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        match fetch_quotes(&missing) {
+            Ok(extra) => {
+                for q in extra {
+                    got.insert(q.secid.to_ascii_uppercase(), q);
+                }
+            }
+            Err(e) if got.is_empty() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(in_order(got.into_values().collect(), secids))
 }
 
 fn in_order(mut got: Vec<Quote>, secids: &[String]) -> Vec<Quote> {
@@ -441,6 +574,264 @@ pub fn fetch_series(secid: &str, range: &str) -> Result<Series> {
     Ok(Series { secid: secid.into(), range: range.into(), intraday: klt < 100, points, base })
 }
 
+/// 拉取指定日期区间(YYYY-MM-DD,含首尾)的前复权日线 OHLCV。拒绝场外基金(OF.)。
+/// 多源自动兜底:东方财富 push2his → 腾讯 fqkline → Yahoo Finance v8。
+pub fn fetch_ohlcv(secid: &str, start_date: &str, end_date: &str) -> Result<Vec<Bar>> {
+    fetch_ohlcv_with_longport(None, secid, start_date, end_date)
+}
+
+/// 当长桥与免费源都返回数据时,若免费源能提供明显更早的历史(提前 > 30 天)且尾部未落后超过 10 天,
+/// 则整体采用单一免费源的完整前复权序列,避免混拼不同数据源造成复权断层。
+pub fn pick_better_series(lp_bars: Vec<Bar>, free_bars: Vec<Bar>) -> Vec<Bar> {
+    if lp_bars.is_empty() {
+        return free_bars;
+    }
+    if free_bars.is_empty() {
+        return lp_bars;
+    }
+    let parse = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+    let (Some(lp_first), Some(lp_last), Some(fr_first), Some(fr_last)) = (
+        lp_bars.first().and_then(|b| parse(&b.date)),
+        lp_bars.last().and_then(|b| parse(&b.date)),
+        free_bars.first().and_then(|b| parse(&b.date)),
+        free_bars.last().and_then(|b| parse(&b.date)),
+    ) else {
+        return lp_bars;
+    };
+    let much_earlier = (lp_first - fr_first).num_days() > 30;
+    let tail_ok = (lp_last - fr_last).num_days() <= 10;
+    if much_earlier && tail_ok {
+        free_bars
+    } else {
+        lp_bars
+    }
+}
+
+fn fetch_ohlcv_free(secid: &str, beg: NaiveDate, end: NaiveDate, errors: &mut Vec<String>) -> Option<Vec<Bar>> {
+    // 免费多源故障转移: 东方财富 → 腾讯 fqkline → Yahoo Finance v8
+    match fetch_ohlcv_eastmoney(secid, beg, end) {
+        Ok(bars) if !bars.is_empty() => return Some(bars),
+        Ok(_) => errors.push("东方财富:返回空数据".into()),
+        Err(e) => errors.push(format!("东方财富:{e}")),
+    }
+    if let Some(tc) = tencent_kline_symbol(secid) {
+        match fetch_ohlcv_tencent(&tc, beg, end) {
+            Ok(bars) if !bars.is_empty() => return Some(bars),
+            Ok(_) => errors.push("腾讯:返回空数据".into()),
+            Err(e) => errors.push(format!("腾讯:{e}")),
+        }
+    }
+    if let Some(yh) = yahoo_symbol(secid) {
+        match fetch_ohlcv_yahoo(&yh, beg, end) {
+            Ok(bars) if !bars.is_empty() => return Some(bars),
+            Ok(_) => errors.push("Yahoo:返回空数据".into()),
+            Err(e) => errors.push(format!("Yahoo:{e}")),
+        }
+    }
+    None
+}
+
+/// 支持优先走长桥 OpenAPI(若已配置且支持该标的),查不到、失败或长桥历史深度明显不足时自动回退免费多源池。
+pub fn fetch_ohlcv_with_longport(
+    lp: Option<&crate::longport::LongPortConfig>,
+    secid: &str,
+    start_date: &str,
+    end_date: &str,
+) -> Result<Vec<Bar>> {
+    if secid.starts_with(FUND_PREFIX) {
+        return Err(Error::Invalid("当前仅支持 A 股 / 场内 ETF 与港美股场内证券，不支持场外基金".into()));
+    }
+    let beg = NaiveDate::parse_from_str(start_date, "%Y-%m-%d")
+        .map_err(|_| Error::Invalid(format!("开始日期格式不正确:{start_date}")))?;
+    let end = NaiveDate::parse_from_str(end_date, "%Y-%m-%d")
+        .map_err(|_| Error::Invalid(format!("结束日期格式不正确:{end_date}")))?;
+    if beg > end {
+        return Err(Error::Invalid("开始日期不能晚于结束日期".into()));
+    }
+    let mut errors: Vec<String> = Vec::new();
+    let mut lp_bars: Option<Vec<Bar>> = None;
+    if let Some(cfg) = lp.filter(|c| c.is_active()) {
+        if crate::longport::secid_to_symbol(secid).is_some() {
+            match crate::longport::fetch_ohlcv(cfg, secid, start_date, end_date) {
+                Ok(bars) if !bars.is_empty() => {
+                    let head_gap = bars
+                        .first()
+                        .and_then(|b| NaiveDate::parse_from_str(&b.date, "%Y-%m-%d").ok())
+                        .map(|d| (d - beg).num_days())
+                        .unwrap_or(0);
+                    if head_gap <= 45 {
+                        return Ok(bars);
+                    }
+                    // 长桥历史深度短于请求起点(例如部分 A 股 ETF 仅保留 2020-10 以后),尝试用免费源完整补深
+                    lp_bars = Some(bars);
+                }
+                Ok(_) => errors.push("长桥:该标的暂无历史日线".into()),
+                Err(e) => errors.push(format!("长桥:{e}")),
+            }
+        }
+    }
+    if let Some(free) = fetch_ohlcv_free(secid, beg, end, &mut errors) {
+        return Ok(match lp_bars {
+            Some(lp_list) => pick_better_series(lp_list, free),
+            None => free,
+        });
+    }
+    if let Some(lp_list) = lp_bars {
+        return Ok(lp_list);
+    }
+    Err(Error::Net(format!("多源拉取历史日线均失败({}): {}", secid, errors.join("；"))))
+}
+
+fn fetch_ohlcv_eastmoney(secid: &str, beg: NaiveDate, end: NaiveDate) -> Result<Vec<Bar>> {
+    let beg_s = beg.format("%Y%m%d").to_string();
+    let end_s = end.format("%Y%m%d").to_string();
+    let v = get_json(KLINE_URL, &[
+        ("secid", secid),
+        ("klt", "101"),
+        ("fqt", "1"),
+        ("beg", &beg_s),
+        ("end", &end_s),
+        ("fields1", "f1,f2,f3"),
+        ("fields2", "f51,f52,f53,f54,f55,f56"),
+    ])?;
+    Ok(parse_ohlcv(&v))
+}
+
+/// secid → 腾讯 fqkline 代码(sh600519 / sz000001 / hk00700 / usAAPL)
+pub fn tencent_kline_symbol(secid: &str) -> Option<String> {
+    let (m, code) = secid.split_once('.')?;
+    match m {
+        "1" => Some(format!("sh{code}")),
+        "0" => {
+            let prefix = if code.starts_with('4') || code.starts_with('8') || code.starts_with("92") { "bj" } else { "sz" };
+            Some(format!("{prefix}{code}"))
+        }
+        "116" => Some(format!("hk{}", pad_hk(code))),
+        "105" | "106" | "107" => Some(format!("us{}", code.replace('_', "."))),
+        _ => None,
+    }
+}
+
+fn num_flex(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+}
+
+/// 腾讯 fqkline JSON 解析:每行 [日期, 开, 收, 高, 低, 量, ...]
+pub fn parse_tencent_ohlcv(v: &Value, tc_code: &str) -> Vec<Bar> {
+    let node = &v["data"][tc_code];
+    let rows = node["qfqday"].as_array().or_else(|| node["day"].as_array());
+    let Some(rows) = rows else { return vec![] };
+    let mut out: Vec<Bar> = rows
+        .iter()
+        .filter_map(|r| {
+            let arr = r.as_array()?;
+            if arr.len() < 6 {
+                return None;
+            }
+            let date = arr[0].as_str()?.trim();
+            if date.len() != 10 || NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+                return None;
+            }
+            let open = num_flex(&arr[1])?;
+            let close = num_flex(&arr[2])?;
+            let high = num_flex(&arr[3])?;
+            let low = num_flex(&arr[4])?;
+            let volume = num_flex(&arr[5]).unwrap_or(0.0);
+            if ![open, high, low, close].iter().all(|x| x.is_finite() && *x > 0.0) || !volume.is_finite() || volume < 0.0 {
+                return None;
+            }
+            Some(sanitize_bar(Bar { date: date.to_string(), open, high, low, close, volume }))
+        })
+        .collect();
+    out.sort_by(|a, b| a.date.cmp(&b.date));
+    out.dedup_by(|a, b| a.date == b.date);
+    out
+}
+
+fn fetch_ohlcv_tencent(tc_code: &str, beg: NaiveDate, end: NaiveDate) -> Result<Vec<Bar>> {
+    // 腾讯单次最多 640 根日线(~2.5 年),按 2 年分段拉取拼接
+    let mut all = Vec::new();
+    let mut cur = beg;
+    while cur <= end {
+        let next_end = (cur + chrono::Days::new(720)).min(end);
+        let param = format!("{tc_code},day,{},{},640,qfq", cur.format("%Y-%m-%d"), next_end.format("%Y-%m-%d"));
+        let v = get_json(TENCENT_KLINE_URL, &[("param", &param)])?;
+        all.extend(parse_tencent_ohlcv(&v, tc_code));
+        cur = next_end + chrono::Days::new(1);
+    }
+    all.sort_by(|a, b| a.date.cmp(&b.date));
+    all.dedup_by(|a, b| a.date == b.date);
+    Ok(all)
+}
+
+/// secid → Yahoo Finance 代码(600519.SS / 000001.SZ / 0700.HK / AAPL / BRK-B)
+pub fn yahoo_symbol(secid: &str) -> Option<String> {
+    let (m, code) = secid.split_once('.')?;
+    match m {
+        "1" => Some(format!("{code}.SS")),
+        "0" if !(code.starts_with('4') || code.starts_with('8') || code.starts_with("92")) => Some(format!("{code}.SZ")),
+        "116" => {
+            let trimmed = code.trim_start_matches('0');
+            let hk = if trimmed.len() >= 4 { trimmed.to_string() } else { format!("{trimmed:0>4}") };
+            Some(format!("{hk}.HK"))
+        }
+        "105" | "106" | "107" => Some(code.replace('_', "-")),
+        _ => None,
+    }
+}
+
+/// Yahoo Finance v8 Chart JSON 解析,用 adjclose/close 对 OHLC 统一做前复权缩放
+pub fn parse_yahoo_ohlcv(v: &Value) -> Vec<Bar> {
+    let Some(res) = v["chart"]["result"].as_array().and_then(|a| a.first()) else { return vec![] };
+    let Some(ts) = res["timestamp"].as_array() else { return vec![] };
+    let Some(q) = res["indicators"]["quote"].as_array().and_then(|a| a.first()) else { return vec![] };
+    let adj = res["indicators"]["adjclose"].as_array().and_then(|a| a.first()).and_then(|x| x["adjclose"].as_array());
+    let (opens, highs, lows, closes, vols) = (
+        q["open"].as_array(), q["high"].as_array(), q["low"].as_array(), q["close"].as_array(), q["volume"].as_array(),
+    );
+    let (Some(opens), Some(highs), Some(lows), Some(closes)) = (opens, highs, lows, closes) else { return vec![] };
+
+    let mut out = Vec::new();
+    for (i, t) in ts.iter().enumerate() {
+        let Some(secs) = t.as_i64() else { continue };
+        let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) else { continue };
+        let (Some(o), Some(h), Some(l), Some(c)) = (
+            opens.get(i).and_then(num), highs.get(i).and_then(num), lows.get(i).and_then(num), closes.get(i).and_then(num),
+        ) else { continue };
+        if ![o, h, l, c].iter().all(|x| x.is_finite() && *x > 0.0) {
+            continue;
+        }
+        let factor = adj
+            .and_then(|a| a.get(i))
+            .and_then(num)
+            .filter(|a| a.is_finite() && *a > 0.0)
+            .map(|a| a / c)
+            .unwrap_or(1.0);
+        let volume = vols.and_then(|v| v.get(i)).and_then(num).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
+        out.push(sanitize_bar(Bar {
+            date: dt.format("%Y-%m-%d").to_string(),
+            open: o * factor,
+            high: h * factor,
+            low: l * factor,
+            close: c * factor,
+            volume,
+        }));
+    }
+    out.sort_by(|a, b| a.date.cmp(&b.date));
+    out.dedup_by(|a, b| a.date == b.date);
+    out
+}
+
+fn fetch_ohlcv_yahoo(yh_sym: &str, beg: NaiveDate, end: NaiveDate) -> Result<Vec<Bar>> {
+    let p1 = beg.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp().to_string();
+    let p2 = (end + chrono::Days::new(1)).and_hms_opt(23, 59, 59).unwrap().and_utc().timestamp().to_string();
+    let url = format!("{YAHOO_CHART_URL}{yh_sym}");
+    let v = get_json(&url, &[("period1", &p1), ("period2", &p2), ("interval", "1d")])?;
+    Ok(parse_yahoo_ohlcv(&v))
+}
+
 // ---------- 持仓估值 ----------
 
 /// 场外基金的 secid 前缀:行情接口里没有这个市场,单独用基金接口取最新净值
@@ -533,8 +924,42 @@ fn to_price(q: &Quote, fx: &HashMap<String, f64>) -> std::result::Result<Price, 
     Ok(Price { secid: q.secid.clone(), name: q.name.clone(), price, currency: currency.into(), price_cny: price * rate, time: q.time.clone() })
 }
 
-/// 一次取多只的报价和所需汇率,返回人民币价格;取不到的给出原因
-fn fetch_exchange(secids: &[String]) -> HashMap<String, std::result::Result<Price, String>> {
+/// 行情走势(支持长桥优先 + 多源日线兜底;分钟线仍走东方财富)
+pub fn fetch_series_with_longport(lp: Option<&crate::longport::LongPortConfig>, secid: &str, range: &str) -> Result<Series> {
+    let (klt, _) = range_params(range)?;
+    if klt >= 100 {
+        let today = chrono::Local::now().date_naive();
+        let lookback_days = match range { "1m" => 60, "3m" => 130, "1y" => 410, _ => 1900 };
+        let start = (today - chrono::Duration::days(lookback_days)).format("%Y-%m-%d").to_string();
+        let end = today.format("%Y-%m-%d").to_string();
+        // 长桥启用时优先长桥日线;否则先试东财,失败再自动走腾讯/Yahoo 兜底
+        if lp.is_some_and(|c| c.is_active()) && crate::longport::secid_to_symbol(secid).is_some() {
+            if let Ok(bars) = fetch_ohlcv_with_longport(lp, secid, &start, &end) {
+                if !bars.is_empty() {
+                    let pts: Vec<Point> = bars.into_iter().map(|b| Point { t: b.date, price: b.close }).collect();
+                    let (points, base) = trim_range(pts, range);
+                    return Ok(Series { secid: secid.into(), range: range.into(), intraday: false, points, base });
+                }
+            }
+        }
+        if let Ok(s) = fetch_series(secid, range) {
+            if !s.points.is_empty() {
+                return Ok(s);
+            }
+        }
+        let bars = fetch_ohlcv_with_longport(lp, secid, &start, &end)?;
+        let pts: Vec<Point> = bars.into_iter().map(|b| Point { t: b.date, price: b.close }).collect();
+        let (points, base) = trim_range(pts, range);
+        return Ok(Series { secid: secid.into(), range: range.into(), intraday: false, points, base });
+    }
+    fetch_series(secid, range)
+}
+
+/// 一次取多只的报价和所需汇率,返回人民币价格;支持优先走长桥 OpenAPI
+pub fn fetch_exchange_with_longport(
+    lp: Option<&crate::longport::LongPortConfig>,
+    secids: &[String],
+) -> HashMap<String, std::result::Result<Price, String>> {
     let mut ask: Vec<String> = secids.to_vec();
     for s in secids {
         if let (_, Some(p)) = currency_of(s) {
@@ -543,7 +968,7 @@ fn fetch_exchange(secids: &[String]) -> HashMap<String, std::result::Result<Pric
             }
         }
     }
-    let quotes = match fetch_quotes(&ask) {
+    let quotes = match fetch_quotes_with_longport(lp, &ask) {
         Ok(q) => q,
         Err(e) => return secids.iter().map(|s| (s.clone(), Err(e.to_string()))).collect(),
     };
@@ -555,6 +980,11 @@ fn fetch_exchange(secids: &[String]) -> HashMap<String, std::result::Result<Pric
             (s.clone(), r)
         })
         .collect()
+}
+
+/// 一次取多只的报价和所需汇率,返回人民币价格;取不到的给出原因
+pub fn fetch_exchange(secids: &[String]) -> HashMap<String, std::result::Result<Price, String>> {
+    fetch_exchange_with_longport(None, secids)
 }
 
 /// 按用户输入的代码查最新价。source:exchange 场内(股票、ETF,默认)| fund 场外基金
@@ -717,6 +1147,59 @@ mod tests {
             Point { t: "2026-10-30 09:35".into(), price: 1360.5 },
         ]);
         assert!(parse_klines(&json!({"data": null})).is_empty());
+    }
+
+    #[test]
+    fn ohlcv_parse_and_rejects_fund() {
+        // f51=日期, f52=开, f53=收, f54=高, f55=低, f56=量
+        let v = json!({"data": {"klines": [
+            "2026-10-30,10.0,10.5,10.8,9.9,123456",
+            "2026-10-29,9.8,10.0,10.2,9.7,98765",
+            "bad-line",
+            "2026-10-31,-1.0,10.0,10.0,10.0,100",
+            "2026-10-31,10.0,10.0,10.0,10.0,-5"
+        ]}});
+        let bars = parse_ohlcv(&v);
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0], Bar { date: "2026-10-29".into(), open: 9.8, high: 10.2, low: 9.7, close: 10.0, volume: 98765.0 });
+        assert_eq!(bars[1], Bar { date: "2026-10-30".into(), open: 10.0, high: 10.8, low: 9.9, close: 10.5, volume: 123456.0 });
+        assert!(fetch_ohlcv("OF.110020", "2025-01-01", "2026-01-01").is_err());
+        assert!(fetch_ohlcv("1.510300", "2026-02-01", "2026-01-01").is_err());
+    }
+
+    #[test]
+    fn tencent_and_yahoo_fallback_parsers_work() {
+        assert_eq!(tencent_kline_symbol("1.510300").as_deref(), Some("sh510300"));
+        assert_eq!(tencent_kline_symbol("0.000001").as_deref(), Some("sz000001"));
+        assert_eq!(tencent_kline_symbol("116.00700").as_deref(), Some("hk00700"));
+        assert_eq!(tencent_kline_symbol("106.BRK_B").as_deref(), Some("usBRK.B"));
+
+        let tc = json!({"data":{"sh510300":{"qfqday":[
+            ["2025-01-03","4.10","4.20","4.25","4.05","50000"],
+            ["2025-01-02","4.00","4.10","4.12","3.98","40000"]
+        ]}}});
+        let tb = parse_tencent_ohlcv(&tc, "sh510300");
+        assert_eq!(tb.len(), 2);
+        assert_eq!(tb[0], Bar { date: "2025-01-02".into(), open: 4.0, high: 4.12, low: 3.98, close: 4.1, volume: 40000.0 });
+        assert_eq!(tb[1], Bar { date: "2025-01-03".into(), open: 4.1, high: 4.25, low: 4.05, close: 4.2, volume: 50000.0 });
+
+        assert_eq!(yahoo_symbol("1.600519").as_deref(), Some("600519.SS"));
+        assert_eq!(yahoo_symbol("116.00700").as_deref(), Some("0700.HK"));
+        assert_eq!(yahoo_symbol("106.BRK_B").as_deref(), Some("BRK-B"));
+
+        // Yahoo adjclose=50, close=100 -> 复权系数 0.5, OHLC 统一折半
+        let yh = json!({"chart":{"result":[{
+            "timestamp":[1735776000],
+            "indicators":{
+                "quote":[{"open":[98.0],"high":[104.0],"low":[96.0],"close":[100.0],"volume":[12000]}],
+                "adjclose":[{"adjclose":[50.0]}]
+            }
+        }]}});
+        let yb = parse_yahoo_ohlcv(&yh);
+        assert_eq!(yb.len(), 1);
+        assert_eq!(yb[0].date, "2025-01-02");
+        assert!((yb[0].open - 49.0).abs() < 1e-9);
+        assert!((yb[0].close - 50.0).abs() < 1e-9);
     }
 
     fn pts(items: &[(&str, f64)]) -> Vec<Point> {
@@ -930,6 +1413,24 @@ var hq_str_gb_zzzz="";
         assert_eq!((us.price, us.change, us.change_pct, us.prev_close, us.time.as_deref()), (Some(339.745), Some(-4.885), Some(-1.42), Some(344.63), Some("2026-11-02 22:58")));
         let fx = &q[4];
         assert_eq!((fx.secid.as_str(), fx.price, fx.prev_close, fx.time.as_deref()), ("133.USDCNH", Some(6.6459), Some(6.6528), Some("2026-11-02 22:58")));
+    }
+
+    #[test]
+    fn sanitizes_ohlc_and_picks_deeper_consistent_series() {
+        let b = sanitize_bar(Bar { date: "2020-11-18".into(), open: 304.8, high: 301.1, low: 302.0, close: 300.8, volume: -5.0 });
+        assert_eq!(b.high, 304.8);
+        assert_eq!(b.low, 300.8);
+        assert_eq!(b.volume, 0.0);
+
+        let mk = |d: &str| Bar { date: d.into(), open: 4.0, high: 4.1, low: 3.9, close: 4.0, volume: 100.0 };
+        let lp = vec![mk("2020-10-16"), mk("2023-12-05")];
+        let deeper_free = vec![mk("2017-12-15"), mk("2023-12-05")];
+        let same_depth_free = vec![mk("2020-10-13"), mk("2023-12-05")];
+        let stale_free = vec![mk("2017-12-15"), mk("2023-11-01")];
+
+        assert_eq!(pick_better_series(lp.clone(), deeper_free)[0].date, "2017-12-15");
+        assert_eq!(pick_better_series(lp.clone(), same_depth_free)[0].date, "2020-10-16");
+        assert_eq!(pick_better_series(lp, stale_free)[0].date, "2020-10-16");
     }
 
     /// 只走新浪兜底:cargo test live_sina -- --ignored --nocapture

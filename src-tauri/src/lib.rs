@@ -12,8 +12,10 @@ pub mod db;
 pub mod goals;
 mod insights;
 mod interest;
+pub mod longport;
 pub mod market;
 pub mod portfolio;
+pub mod quant;
 pub mod recurring;
 pub mod report;
 mod review;
@@ -267,6 +269,9 @@ fn spawn_alert_loop(app: tauri::AppHandle) {
             if let Err(e) = check_alerts(&app) {
                 eprintln!("涨跌提醒检查失败(下一轮再试):{e}");
             }
+            if let Err(e) = check_quant_signals(&app) {
+                eprintln!("量化信号检查失败(下一轮再试):{e}");
+            }
             std::thread::sleep(EVERY);
         }
     });
@@ -278,7 +283,8 @@ fn check_alerts(app: &tauri::AppHandle) -> R<()> {
     let Some((token, pool)) = auth.active() else { return Ok(()); };
     let mut c = pool.get_conn()?;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let hits = alerts::run_once(&mut c, &today, market::fetch_quotes)?;
+    let lp = longport::get_config(&mut c).ok();
+    let hits = alerts::run_once(&mut c, &today, |secids| market::fetch_quotes_with_longport(lp.as_ref(), secids))?;
     if hits.is_empty() { return Ok(()); }
     auth.if_current(&token, || {
         let granted = matches!(app.notification().permission_state(), Ok(PermissionState::Granted));
@@ -293,6 +299,126 @@ fn check_alerts(app: &tauri::AppHandle) -> R<()> {
         }
     });
     Ok(())
+}
+
+fn check_quant_signals(app: &tauri::AppHandle) -> R<()> {
+    use tauri_plugin_notification::{NotificationExt, PermissionState};
+    let auth = app.state::<AppState>().auth()?;
+    let Some((token, pool)) = auth.active() else { return Ok(()); };
+    let mut c = pool.get_conn()?;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let scanned = quant::signals::scan_once(&mut c, &today)?;
+    if scanned.new_signals.is_empty() { return Ok(()); }
+    auth.if_current(&token, || {
+        let granted = matches!(app.notification().permission_state(), Ok(PermissionState::Granted));
+        let _ = alerts::set_notify_denied(&mut c, !granted);
+        if granted {
+            for s in &scanned.new_signals {
+                let (title, body) = quant::signals::notice_text(s);
+                if let Err(e) = app.notification().builder().title(title).body(body).show() {
+                    eprintln!("发送量化信号通知失败:{e}");
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// 量化交易:标的解析、策略 CRUD、回测、隔离模拟盘与信号提醒
+#[tauri::command]
+async fn quant_resolve_symbol(s: State<'_, AppState>, session_token: String, code: String) -> R<quant::SymbolSpec> {
+    s.pool(&session_token)?;
+    blocking(move || quant::resolve_symbol(&code)).await
+}
+#[tauri::command]
+fn quant_list_strategies(s: State<AppState>, session_token: String) -> R<Vec<quant::StrategyRecord>> {
+    quant::list_strategies(&mut s.conn(&session_token)?)
+}
+#[tauri::command]
+fn quant_save_strategy(s: State<AppState>, session_token: String, input: quant::StrategyInput) -> R<quant::StrategyRecord> {
+    quant::save_strategy(&mut s.conn(&session_token)?, &input)
+}
+#[tauri::command]
+fn quant_update_strategy(s: State<AppState>, session_token: String, id: i64, input: quant::StrategyInput) -> R<quant::StrategyRecord> {
+    quant::update_strategy(&mut s.conn(&session_token)?, id, &input)
+}
+#[tauri::command]
+fn quant_set_strategy_flags(s: State<AppState>, session_token: String, id: i64, paper_enabled: Option<bool>, signal_enabled: Option<bool>) -> R<quant::StrategyRecord> {
+    quant::set_strategy_flags(&mut s.conn(&session_token)?, id, paper_enabled, signal_enabled)
+}
+#[tauri::command]
+fn quant_delete_strategy(s: State<AppState>, session_token: String, id: i64) -> R<()> {
+    quant::delete_strategy(&mut s.conn(&session_token)?, id)
+}
+#[derive(serde::Serialize)]
+struct QuantRunBacktestResponse {
+    result: quant::BacktestResult,
+    saved_id: Option<i64>,
+}
+#[tauri::command]
+async fn quant_run_backtest(s: State<'_, AppState>, session_token: String, request: quant::BacktestRequest, today: String) -> R<QuantRunBacktestResponse> {
+    let pool = s.pool(&session_token)?;
+    blocking(move || {
+        let mut c = pool.get_conn()?;
+        let (result, saved_id) = quant::run_backtest(&mut c, &request, &today)?;
+        Ok(QuantRunBacktestResponse { result, saved_id })
+    }).await
+}
+#[tauri::command]
+fn quant_list_backtests(s: State<AppState>, session_token: String) -> R<Vec<quant::SavedBacktest>> {
+    quant::list_backtests(&mut s.conn(&session_token)?, 30)
+}
+#[tauri::command]
+fn quant_get_backtest(s: State<AppState>, session_token: String, id: i64) -> R<quant::SavedBacktestDetail> {
+    quant::get_backtest_detail(&mut s.conn(&session_token)?, id)
+}
+#[tauri::command]
+fn quant_delete_backtest(s: State<AppState>, session_token: String, id: i64) -> R<()> {
+    quant::delete_backtest(&mut s.conn(&session_token)?, id)
+}
+#[tauri::command]
+fn quant_init_paper(s: State<AppState>, session_token: String, input: quant::paper::PaperInitInput, today: String) -> R<quant::paper::PaperView> {
+    quant::paper::init_account(&mut s.conn(&session_token)?, &input, &today)
+}
+#[tauri::command]
+async fn quant_get_paper(s: State<'_, AppState>, session_token: String, today: String, refresh: bool) -> R<Option<quant::paper::PaperView>> {
+    let pool = s.pool(&session_token)?;
+    blocking(move || {
+        let mut c = pool.get_conn()?;
+        if refresh { quant::paper::refresh_paper_valuation(&mut c, &today) } else { quant::paper::get_view_cached(&mut c) }
+    }).await
+}
+#[tauri::command]
+fn quant_reset_paper(s: State<AppState>, session_token: String, initial_cash: Option<i64>, today: String) -> R<quant::paper::PaperView> {
+    quant::paper::reset_account(&mut s.conn(&session_token)?, initial_cash, &today)
+}
+#[tauri::command]
+async fn quant_place_paper_order(s: State<'_, AppState>, session_token: String, input: quant::paper::ManualOrderInput, today: String) -> R<quant::paper::PaperOrder> {
+    let pool = s.pool(&session_token)?;
+    blocking(move || quant::paper::place_manual_order(&mut pool.get_conn()?, &input, &today)).await
+}
+#[tauri::command]
+async fn quant_step_paper(s: State<'_, AppState>, session_token: String, today: String) -> R<quant::paper::StepSummary> {
+    let pool = s.pool(&session_token)?;
+    blocking(move || quant::paper::step_paper_trading(&mut pool.get_conn()?, &today)).await
+}
+#[tauri::command]
+fn quant_list_signals(s: State<AppState>, session_token: String, status: Option<String>) -> R<Vec<quant::signals::SignalRecord>> {
+    quant::signals::list_signals(&mut s.conn(&session_token)?, status.as_deref(), 100)
+}
+#[tauri::command]
+async fn quant_scan_signals(s: State<'_, AppState>, session_token: String, today: String) -> R<quant::signals::SignalScanResult> {
+    let pool = s.pool(&session_token)?;
+    blocking(move || quant::signals::scan_once(&mut pool.get_conn()?, &today)).await
+}
+#[tauri::command]
+fn quant_ignore_signal(s: State<AppState>, session_token: String, id: i64) -> R<()> {
+    quant::signals::ignore_signal(&mut s.conn(&session_token)?, id)
+}
+#[tauri::command]
+async fn quant_execute_signal(s: State<'_, AppState>, session_token: String, id: i64, today: String) -> R<quant::paper::PaperOrder> {
+    let pool = s.pool(&session_token)?;
+    blocking(move || quant::signals::execute_signal_to_paper(&mut pool.get_conn()?, id, &today)).await
 }
 
 /// 持仓盈亏汇总(含今年以来)
@@ -416,14 +542,27 @@ fn remove_watch(s: State<AppState>, session_token: String, id: i64) -> R<()> {
 }
 #[tauri::command]
 async fn get_quotes(s: State<'_, AppState>, session_token: String, secids: Vec<String>) -> R<Vec<market::Quote>> {
-    s.pool(&session_token)?;
-    blocking(move || market::fetch_quotes(&secids)).await
+    let lp = longport::get_config(&mut s.conn(&session_token)?).ok();
+    blocking(move || market::fetch_quotes_with_longport(lp.as_ref(), &secids)).await
 }
 /// range:1d | 5d | 1m | 3m | 1y | 5y
 #[tauri::command]
 async fn get_price_series(s: State<'_, AppState>, session_token: String, secid: String, range: String) -> R<market::Series> {
+    let lp = longport::get_config(&mut s.conn(&session_token)?).ok();
+    blocking(move || market::fetch_series_with_longport(lp.as_ref(), &secid, &range)).await
+}
+#[tauri::command]
+fn get_market_source_config(s: State<AppState>, session_token: String) -> R<longport::LongPortConfig> {
+    longport::get_config(&mut s.conn(&session_token)?)
+}
+#[tauri::command]
+fn save_market_source_config(s: State<AppState>, session_token: String, config: longport::LongPortConfig) -> R<longport::LongPortConfig> {
+    longport::save_config(&mut s.conn(&session_token)?, &config)
+}
+#[tauri::command]
+async fn test_longport_connection(s: State<'_, AppState>, session_token: String, config: longport::LongPortConfig) -> R<longport::ProbeResult> {
     s.pool(&session_token)?;
-    blocking(move || market::fetch_series(&secid, &range)).await
+    blocking(move || Ok(longport::test_connection(&config))).await
 }
 
 #[tauri::command]
@@ -478,7 +617,12 @@ pub fn run() {
             list_holdings, add_holding, update_holding, delete_holding, pnl_summary, get_alert_settings, save_alert_settings, refresh_holding_prices, lookup_price, list_products, add_product, update_product, delete_product,
             get_risk_profile, save_risk_profile, set_account_rate, interest_overview, get_portfolio_advice, calculate_interest,
             list_watchlist, add_watch, remove_watch, get_quotes, get_price_series,
-            preview_import, commit_import, generate_review, save_review, list_reviews, delete_review, get_insights
+            get_market_source_config, save_market_source_config, test_longport_connection,
+            preview_import, commit_import, generate_review, save_review, list_reviews, delete_review, get_insights,
+            quant_resolve_symbol, quant_list_strategies, quant_save_strategy, quant_update_strategy, quant_set_strategy_flags, quant_delete_strategy,
+            quant_run_backtest, quant_list_backtests, quant_get_backtest, quant_delete_backtest,
+            quant_init_paper, quant_get_paper, quant_reset_paper, quant_place_paper_order, quant_step_paper,
+            quant_list_signals, quant_scan_signals, quant_ignore_signal, quant_execute_signal
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
