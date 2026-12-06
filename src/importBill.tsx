@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Account, Category, ImportPreview, ImportResult, ImportRow, useApi, fmt } from "./api";
+import { SlidingGroup } from "./sliding";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : String(e));
 export const BILL_EXTS = ["csv", "xlsx", "xls"];
@@ -95,11 +96,11 @@ export function ImportModal({ path, accounts, cats, onClose, onDone }: {
             )}
 
             <div className="imp-bar">
-              <div className="seg" role="tablist">
+              <SlidingGroup active={tab} className="seg" role="tablist">
                 <button role="tab" aria-selected={tab === "todo"} className={tab === "todo" ? "on" : ""} onClick={() => setTab("todo")}>待入账 {groups.todo.length}</button>
                 {groups.dup.length > 0 && <button role="tab" aria-selected={tab === "dup"} className={tab === "dup" ? "on" : ""} onClick={() => setTab("dup")}>疑似重复 {groups.dup.length}</button>}
                 <button role="tab" aria-selected={tab === "skip"} className={tab === "skip" ? "on" : ""} onClick={() => setTab("skip")}>已跳过 {groups.skip.length}</button>
-              </div>
+              </SlidingGroup>
               {tab !== "skip" && list.length > 0 && (
                 <span className="imp-all">
                   <button className="lnk" onClick={() => setAll(list, true)}>全选</button>

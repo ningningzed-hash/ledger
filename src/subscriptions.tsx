@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { Account, Category, SubFrequency, SubPreview, Subscription, SubscriptionInput, useApi, fmt, toCents, today } from "./api";
 import { STATUS_TEXT, detailText, monthlyHint, nextText, previewText, scheduleText } from "./subText";
+import { SlidingGroup } from "./sliding";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : String(e));
 
@@ -202,10 +203,10 @@ function SubModal({ sub, accounts, cats, onClose, onSaved }: {
       <form className="sheet" onSubmit={submit}>
         <h2>{edit ? `编辑「${sub.name}」` : "新建订阅"}</h2>
         {!edit && (
-          <div className="tog">
+          <SlidingGroup active={kind} className="tog">
             <button type="button" className={kind === "expense" ? "on" : ""} onClick={() => switchKind("expense")}>支出</button>
             <button type="button" className={kind === "income" ? "on" : ""} onClick={() => switchKind("income")}>收入</button>
-          </div>
+          </SlidingGroup>
         )}
 
         <label className="lbl">名称</label>

@@ -22,7 +22,7 @@ const VERSION: i64 = 1;
 const MAX_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
 
 /// (表名, 列, 排序表达式)。按外键依赖顺序排列:被引用的表在前。
-pub const TABLES: [(&str, &[&str], &str); 19] = [
+pub const TABLES: [(&str, &[&str], &str); 26] = [
     ("category", &["id", "name", "kind"], "`id`"),
     ("account", &["id", "name", "kind", "currency", "archived"], "`id`"),
     ("valuation", &["id", "account_id", "date", "amount", "created_at"], "`id`"),
@@ -42,12 +42,20 @@ pub const TABLES: [(&str, &[&str], &str); 19] = [
     ("import_rule", &["kind", "pattern", "target_id"], "`kind`,`pattern`"),
     ("review", &["month", "content", "created_at"], "`month`"),
     ("holding_snapshot", &["date", "value", "cost"], "`date`"),
+    ("quant_strategy", &["id", "name", "kind", "symbols_json", "params_json", "cost_json", "paper_enabled", "signal_enabled", "last_paper_day", "created_at", "updated_at"], "`id`"),
+    ("quant_backtest", &["id", "strategy_id", "strategy_name", "kind", "symbols_json", "params_json", "start_date", "end_date", "initial_cash", "metrics_json", "equity_json", "trades_json", "created_at"], "`id`"),
+    ("quant_paper_account", &["id", "name", "initial_cash", "cash", "commission_bps", "stamp_duty_bps", "slippage_bps", "created_at", "updated_at"], "`id`"),
+    ("quant_paper_position", &["id", "account_id", "secid", "code", "name", "currency", "shares", "avg_cost_cny", "last_price_native", "last_fx", "last_buy_day", "updated_at"], "`id`"),
+    ("quant_signal", &["id", "strategy_id", "strategy_name", "secid", "name", "quote_day", "side", "ref_price", "suggested_weight", "reason", "status", "created_at"], "`id`"),
+    ("quant_paper_order", &["id", "account_id", "strategy_id", "signal_id", "secid", "name", "side", "trade_date", "shares", "price_native", "fx_rate", "price_cny", "amount_cny", "fee_cny", "reason", "created_at"], "`id`"),
+    ("quant_paper_snapshot", &["account_id", "date", "equity", "cash", "market_value"], "`account_id`,`date`"),
 ];
 
 /// 后来才加入的表:旧版本导出的备份里没有它们,恢复时当作空表(其余的表缺失则是无效备份)
-const OPTIONAL: [&str; 12] = [
+const OPTIONAL: [&str; 19] = [
     "goal", "goal_account", "recurring", "recurring_run", "account_rate", "holding", "product", "watchlist", "import_ref", "import_rule",
     "review", "holding_snapshot",
+    "quant_strategy", "quant_backtest", "quant_paper_account", "quant_paper_position", "quant_signal", "quant_paper_order", "quant_paper_snapshot",
 ];
 
 fn quoted(cols: &[&str]) -> String {
@@ -72,8 +80,12 @@ pub fn dump(c: &mut Conn) -> Result<Json> {
     let mut tables = Map::new();
     for (name, cols, order) in TABLES {
         // 用预编译协议读取,数字列才会以数字(而不是字符串)返回
-        // API 密钥不进备份文件
-        let filter = if name == "setting" { " WHERE `name` <> 'llm_api_key'" } else { "" };
+        // API 密钥与券商凭据不进备份文件
+        let filter = if name == "setting" {
+            " WHERE `name` NOT IN ('llm_api_key','market_longport_app_key','market_longport_app_secret','market_longport_access_token')"
+        } else {
+            ""
+        };
         let rows: Vec<mysql::Row> = tx.exec(format!("SELECT {} FROM `{name}`{filter} ORDER BY {order}", quoted(cols)), ())?;
         let arr = rows
             .into_iter()

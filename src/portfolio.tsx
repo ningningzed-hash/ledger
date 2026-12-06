@@ -5,6 +5,7 @@ import {
   RiskLevel, RiskProfile, useApi, classLabel, fmt, toCents,
 } from "./api";
 import { barScale, linear } from "./charts";
+import { SlidingGroup } from "./sliding";
 import {
   ACTION_LABEL, CURRENCY_NAME, LEVEL_LABEL, bpsToPercent, costHint, costPriceText, emergencyText, excludedText, fillText, holdingMode, noticeClass,
   noticeTag, parseCostPrice, parseShares, percentToBps, pnlClass, pnlText, priceText, productNote, refreshText, rowSummary, sharesText, signedPct,
@@ -525,10 +526,10 @@ function HoldingsModal({ onClose }: { onClose: () => void }) {
           <select className="f" value={accId} onChange={(e) => setAccId(Number(e.target.value))}>
             {accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
           </select>
-          <div className="tog">
+          <SlidingGroup active={auto} className="tog">
             <button type="button" className={auto ? "on" : ""} onClick={() => setAuto(true)}>按份额自动估值</button>
             <button type="button" className={auto ? "" : "on"} onClick={() => setAuto(false)}>手动填金额</button>
-          </div>
+          </SlidingGroup>
           {auto && (
             <>
               <label className="lbl">价格来源</label>
@@ -603,11 +604,11 @@ function ProfileModal({ current, onClose }: { current: RiskProfile | null; onClo
       <form className="sheet" onSubmit={submit} role="dialog" aria-label="风险偏好问卷">
         <h2>风险偏好问卷</h2>
         <label className="lbl">风险等级</label>
-        <div className="tog tog3">
+        <SlidingGroup active={level} className="tog tog3">
           {(Object.keys(LEVEL_LABEL) as RiskLevel[]).map((l) => (
             <button type="button" key={l} className={level === l ? "on" : ""} onClick={() => setLevel(l)}>{LEVEL_LABEL[l]}</button>
           ))}
-        </div>
+        </SlidingGroup>
         <label className="lbl">能接受的最大回撤(%)</label>
         <input className="f" type="number" min="5" max="60" step="1" value={dd} onChange={(e) => setDd(e.target.value)} />
         <label className="lbl">这笔钱几年后用(年)</label>

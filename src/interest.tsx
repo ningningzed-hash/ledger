@@ -3,6 +3,7 @@ import { ACCOUNT_KINDS, InterestOverview, InterestResult, useApi, fmt } from "./
 import { CALCS, CalcDef, Field, RESULT_LABELS, buildArgs, formatPeriod, formatResultValue } from "./interestText";
 import { bpsToPercent, percentToBps } from "./portfolioText";
 import { ChartHead } from "./viz";
+import { SlidingGroup } from "./sliding";
 
 const errText = (e: unknown) => (typeof e === "string" ? e : String(e));
 
@@ -45,9 +46,9 @@ function Calculator() {
   return (
     <>
       <ChartHead title="计算器" />
-      <div className="seg calc-types" role="group" aria-label="计算类型">
+      <SlidingGroup active={type} className="seg calc-types" role="group" aria-label="计算类型">
         {CALCS.map((c) => <button key={c.type} className={type === c.type ? "on" : ""} onClick={() => pick(c.type)}>{c.label}</button>)}
-      </div>
+      </SlidingGroup>
       <form className="calc-form" onSubmit={submit}>
         {def.fields.map((f) => <FieldInput key={`${type}.${f.key}`} f={f} value={values[f.key] ?? f.def ?? ""} onChange={(v) => set(f.key, v)} />)}
         <button className="btn" disabled={busy}>计算</button>
