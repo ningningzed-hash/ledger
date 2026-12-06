@@ -1,0 +1,35 @@
+{
+  "id": "general-evidence",
+  "layer": "general",
+  "status": "active",
+  "title": "验收以同一份源码的实际运行证据为准",
+  "appliesWhen": "所有由研发质量闭环交付的变更",
+  "conclusion": "设计一致性、独立评审和实际运行报告必须绑定同一源码指纹；改代码后全部重新验收。",
+  "do": [
+    "按需求 ID 追踪实现和测试",
+    "记录真实命令、退出码、日志摘要与代码指纹",
+    "缺少隔离环境时报告阻塞"
+  ],
+  "dont": [
+    "将代码审读当作运行验证",
+    "复用修改前的通过报告",
+    "把规则文本当作不可绕过机制"
+  ],
+  "tags": [
+    "质量",
+    "验证",
+    "审查",
+    "governance"
+  ],
+  "evidence": [
+    ".loopforge/governance.py",
+    ".loopforge/tests/test_governance.py"
+  ],
+  "provenance": {
+    "repository": "ningningzed-hash/ledger",
+    "pullRequest": 1,
+    "mergedCommit": "26d1fb5b462617ad26937b0c1c02ed497f24c1f4",
+    "sourceCommit": "26d1fb5b462617ad26937b0c1c02ed497f24c1f4",
+    "mergedAt": "2026-12-06T05:27:06Z"
+  }
+}

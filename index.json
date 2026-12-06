@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "cards": [
+    {
+      "id": "ledger-session-isolation",
+      "layer": "domain",
+      "status": "active",
+      "path": "domain/ledger-session-isolation.json",
+      "title": "异步请求绑定发起用户的账本会话"
+    },
+    {
+      "id": "general-evidence",
+      "layer": "general",
+      "status": "active",
+      "path": "general/general-evidence.json",
+      "title": "验收以同一份源码的实际运行证据为准"
+    }
+  ],
+  "lastMergedCommit": "26d1fb5b462617ad26937b0c1c02ed497f24c1f4"
+}
