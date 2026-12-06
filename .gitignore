@@ -31,3 +31,8 @@ dist-ssr
 database.json
 *.pem
 *.key
+
+# Runtime evidence is archived by LoopForge, never committed as source.
+.agentflow/
+__pycache__/
+*.pyc
